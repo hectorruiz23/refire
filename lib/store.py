@@ -14,7 +14,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import config, evidence
+from . import config, evidence, speech
 
 SCHEMA_VERSION = 1
 
@@ -123,6 +123,20 @@ MIGRATIONS = {
             job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
             fingerprint TEXT,
             result_json TEXT
+        )
+        """,
+        # RF-34: agregados acústicos por turno, sin guardar audio bruto.
+        """
+        CREATE TABLE speech_measurements (
+            session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL CHECK (position >= 0),
+            algorithm_version INTEGER NOT NULL CHECK (algorithm_version >= 1),
+            quality TEXT NOT NULL,
+            valid INTEGER NOT NULL CHECK (valid IN (0, 1)),
+            metrics TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (session_id, position)
         )
         """,
     ),
@@ -392,6 +406,20 @@ class StudioStore:
                 "job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE, "
                 "fingerprint TEXT, result_json TEXT)"
             )
+            # RF-34: mediciones de habla por turno en bases anteriores, sin subir
+            # SCHEMA_VERSION (igual que job_meta).
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS speech_measurements ("
+                "session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, "
+                "position INTEGER NOT NULL CHECK (position >= 0), "
+                "algorithm_version INTEGER NOT NULL CHECK (algorithm_version >= 1), "
+                "quality TEXT NOT NULL, "
+                "valid INTEGER NOT NULL CHECK (valid IN (0, 1)), "
+                "metrics TEXT NOT NULL, "
+                "created_at INTEGER NOT NULL, "
+                "updated_at INTEGER NOT NULL, "
+                "PRIMARY KEY (session_id, position))"
+            )
             # RF-24: evidencias trazables de recuperación de expresiones y
             # metadatos opcionales en sesiones/tarjetas sin cambiar SCHEMA_VERSION.
             conn.execute(
@@ -465,7 +493,24 @@ class StudioStore:
             "FROM turns WHERE session_id = ? ORDER BY position ASC",
             (session_id,),
         ).fetchall()
-        return [dict(row) for row in rows]
+        measurements = {}
+        for row in conn.execute(
+            "SELECT position, metrics FROM speech_measurements WHERE session_id = ?",
+            (session_id,),
+        ):
+            try:
+                parsed = json.loads(row["metrics"])
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if isinstance(parsed, dict):
+                measurements[row["position"]] = parsed
+        out = []
+        for row in rows:
+            item = dict(row)
+            if row["position"] in measurements:
+                item["speech"] = measurements[row["position"]]
+            out.append(item)
+        return out
 
     def _session_out(self, conn, row):
         item = dict(row)
@@ -574,6 +619,25 @@ class StudioStore:
                 }
                 for index, line in enumerate(raw_lines)
             ]
+        old_authors = {
+            row["position"]: row["author"]
+            for row in conn.execute(
+                "SELECT position, author FROM turns WHERE session_id = ?",
+                (session_id,),
+            )
+        }
+        old_measurements = {}
+        for row in conn.execute(
+            "SELECT position, metrics FROM speech_measurements WHERE session_id = ?",
+            (session_id,),
+        ):
+            try:
+                parsed = json.loads(row["metrics"])
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if isinstance(parsed, dict):
+                old_measurements[row["position"]] = parsed
+        conn.execute("DELETE FROM speech_measurements WHERE session_id = ?", (session_id,))
         conn.execute("DELETE FROM turns WHERE session_id = ?", (session_id,))
         for index, turn in enumerate(raw_turns):
             if not isinstance(turn, dict):
@@ -600,6 +664,117 @@ class StudioStore:
                 "created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (session_id, index, author, content, model, ms, created_at),
             )
+            if author != "user":
+                continue
+            measurement = None
+            supplied = turn.get("speech")
+            if isinstance(supplied, dict):
+                measurement = speech.accepted(supplied, content, turn_id=index)
+            elif index in old_measurements and old_authors.get(index) == "user":
+                # Editar solo el texto conserva los silencios y recalcula el numerador.
+                measurement = speech.accepted(old_measurements[index], content, turn_id=index)
+            if measurement is not None:
+                self._write_measurement(conn, session_id, index, measurement)
+
+    @staticmethod
+    def _write_measurement(conn, session_id: str, position: int, measurement: dict,
+                           created_at=None) -> dict:
+        stamp = now_ms()
+        row = conn.execute(
+            "SELECT created_at FROM speech_measurements "
+            "WHERE session_id = ? AND position = ?",
+            (session_id, position),
+        ).fetchone()
+        created = created_at if created_at is not None else (
+            row["created_at"] if row is not None else stamp
+        )
+        values = {
+            "session_id": session_id,
+            "position": position,
+            "algorithm_version": measurement["algorithm_version"],
+            "quality": measurement["quality"],
+            "valid": 1 if measurement["valid"] else 0,
+            "metrics": json.dumps(measurement, ensure_ascii=False),
+            "created_at": created,
+            "updated_at": stamp,
+        }
+        conn.execute(
+            "INSERT INTO speech_measurements (session_id, position, algorithm_version, "
+            "quality, valid, metrics, created_at, updated_at) "
+            "VALUES (:session_id, :position, :algorithm_version, :quality, :valid, "
+            ":metrics, :created_at, :updated_at) "
+            "ON CONFLICT(session_id, position) DO UPDATE SET "
+            "algorithm_version = excluded.algorithm_version, "
+            "quality = excluded.quality, valid = excluded.valid, "
+            "metrics = excluded.metrics, updated_at = excluded.updated_at",
+            values,
+        )
+        return values
+
+    @staticmethod
+    def _measurement_out(row) -> dict:
+        item = dict(row)
+        item["valid"] = bool(item.get("valid"))
+        item["turn_id"] = item.get("position")
+        try:
+            item["metrics"] = json.loads(item["metrics"]) if item.get("metrics") else {}
+        except (TypeError, json.JSONDecodeError):
+            item["metrics"] = {}
+        return item
+
+    def save_speech_measurement(self, session_id: str, position: int, measurement,
+                                content=None) -> dict:
+        """Guarda o actualiza la medición de un turno grabado del alumno."""
+        session_id = _identifier(session_id, "session_id")
+        position = _non_negative_int(position, "position")
+        try:
+            with self._write() as conn:
+                turn = conn.execute(
+                    "SELECT author, content FROM turns "
+                    "WHERE session_id = ? AND position = ?",
+                    (session_id, position),
+                ).fetchone()
+                if turn is None or turn["author"] != "user":
+                    raise InvalidRecord(
+                        "Solo los turnos grabados del alumno tienen medición."
+                    )
+                text = turn["content"] if content is None else _text(content, "content")
+                clean = speech.accepted(measurement, text, turn_id=position)
+                if clean is None:
+                    raise InvalidRecord("La medición no tiene un formato válido.")
+                self._write_measurement(conn, session_id, position, clean)
+                row = conn.execute(
+                    "SELECT * FROM speech_measurements "
+                    "WHERE session_id = ? AND position = ?",
+                    (session_id, position),
+                ).fetchone()
+                return self._measurement_out(row)
+        except sqlite3.IntegrityError as exc:
+            raise InvalidRecord(str(exc)) from exc
+
+    def get_speech_measurement(self, session_id: str, position: int):
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT * FROM speech_measurements "
+                "WHERE session_id = ? AND position = ?",
+                (session_id, position),
+            ).fetchone()
+            return self._measurement_out(row) if row is not None else None
+
+    def list_speech_measurements(self, session_id=None) -> list[dict]:
+        with self._read() as conn:
+            if session_id is None:
+                rows = conn.execute(
+                    "SELECT * FROM speech_measurements "
+                    "ORDER BY session_id ASC, position ASC"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM speech_measurements WHERE session_id = ? "
+                    "ORDER BY position ASC",
+                    (session_id,),
+                ).fetchall()
+            return [self._measurement_out(row) for row in rows]
 
     def save_session(self, data: dict, expected_version=None) -> dict:
         """Crea o actualiza una sesión y, si trae ``turns``/``lines``, todo en una transacción."""
@@ -1365,6 +1540,7 @@ class StudioStore:
             conn.execute("DELETE FROM job_meta")
             conn.execute("DELETE FROM jobs")
             conn.execute("DELETE FROM reviews")
+            conn.execute("DELETE FROM speech_measurements")
             conn.execute("DELETE FROM turns")
             conn.execute("DELETE FROM cards")
             conn.execute("DELETE FROM preferences")

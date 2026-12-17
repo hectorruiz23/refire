@@ -23,8 +23,8 @@ from urllib.parse import parse_qs, unquote, urlparse
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from lib import (  # noqa: E402
-    agent, audio, coach, config, reviews, session, shadow, shadow_youtube, srs, store,
-    studio, talk, text, vault,
+    agent, audio, coach, config, reviews, session, shadow, shadow_youtube, speech, srs,
+    store, studio, talk, text, vault,
 )
 
 MAX_BODY = 4 * 1024 * 1024
@@ -306,7 +306,17 @@ class Handler(BaseHTTPRequestHandler):
                         key = reviews.submit(self._json_body())
                         return self._json(202, {"ok": True, "id": key})
                     if action == "listen":
-                        result = coach.audio(raw=self._read_body())
+                        raw = self._read_body()
+                        result = coach.audio(raw=raw)
+                        # La medición es auxiliar: si falla, la transcripción sigue.
+                        try:
+                            measurement = speech.analyze(raw, result.get("text", ""))
+                        except Exception as exc:  # noqa: BLE001
+                            _log("speech_measure_failed: %s: %s" % (
+                                type(exc).__name__, str(exc)[:160]))
+                        else:
+                            if measurement is not None:
+                                result["speech"] = measurement
                     else:
                         result = coach.handle(action, self._json_body())
                 except coach.Problem as exc:
