@@ -28,7 +28,10 @@ vigentes, las tarjetas vencidas, la disponibilidad de audio y el tiempo elegido:
 conserva la opción de reanudar, prioriza repasos vencidos, después patrones
 repetidos y finalmente variedad. Cada propuesta explica el motivo, su duración
 estimada y las evidencias que la justifican; sin audio ofrece práctica escrita y,
-si el tiempo no permite ninguna actividad, deja elegir libremente. Progreso
+si el tiempo no permite ninguna actividad, deja elegir libremente. En Hoy puedes
+empezar la propuesta, pedir otra o practicar libremente; la sesión sin terminar
+se muestra primero para reanudarla o descartarla, y el borrador en uso no se
+pierde cuando llega una revisión. Progreso
 explica qué ha cambiado con ejemplos y límites en repertorio, precisión, interacción,
 coherencia y fluidez: separa el conteo observado de la lectura cualitativa, compara
 ventanas equivalentes del mismo tipo de tarea y la misma modalidad, indica el denominador

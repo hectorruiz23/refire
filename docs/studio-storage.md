@@ -419,6 +419,30 @@ tiempo disponible cambia la propuesta sin migraciones.
   (`#home?minutes=…`) y marcar `#home?audio=0` para ver la opción escrita. Si
   ninguna actividad encaja ofrece «Elegir libremente» hacia Practicar.
 
+## Proponer una actividad en Hoy (RF-28)
+
+Hoy consume el contrato de RF-27 (`GET /api/studio/next` y `planner.build`) en
+lugar de rotar escenas según el número de sesiones. La tarjeta principal muestra
+objetivo, duración estimada, motivo breve y referencias de evidencia solo cuando
+existen; ofrece **Empezar**, **Otra propuesta** y **Práctica libre**.
+
+- **Otra propuesta**: recorre en el cliente `action` y `alternatives` sin enviar
+  estado ni registrar aciertos ni mover vencimientos. Si solo hay una opción,
+  no cambia la propuesta. Se ocultan los tipos de acción que el estudio todavía
+  no sabe iniciar (`implementedKinds`: `resume`, `review`, `pattern`, `scene`,
+  `free`).
+- **Sesión sin terminar**: si hay una sesión abierta, se muestra primero con
+  **Reanudar** y **Descartar**; la sesión y su borrador se conservan hasta que el
+  alumno decida. La propuesta de reanudar no se duplica debajo.
+- **Actualización**: al volver a Hoy, al cambiar los vencimientos (guardado de
+  tarjetas o paso del tiempo) y al recibir una revisión se recalcula la
+  propuesta. Una notificación de revisión no reconstruye un formulario que se
+  esté usando: si hay un campo con foco o cambios sin guardar, se actualiza el
+  aviso y la propuesta en memoria sin repintar el panel.
+- **Resiliencia**: si el planificador falla, `GET /api/studio/state` responde
+  200 con `planner.error = "planner_unavailable"` y `GET /api/studio/next`
+  responde el error estructurado `planner_unavailable`; Hoy muestra un aviso y
+  deja disponible el catálogo y la práctica libre.
 
 ## Comparación de fluidez en situaciones similares (RF-35)
 

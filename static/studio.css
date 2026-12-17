@@ -143,6 +143,16 @@ meter::-webkit-meter-optimum-value{background:var(--accent)}
 .planner-written{margin:10px 0}
 .planner-free{margin:8px 0}
 
+.open-activity{border-color:var(--accent);background:var(--lilac);margin:18px 0;box-shadow:0 0 0 3px #ded6fa}
+.open-activity h2{margin-top:0}
+.planner-card.planner-resume{border-width:2px;background:var(--lilac)}
+.planner-main .button,.planner-main button{text-align:center}
+.planner-failed{border-color:#9e3046;background:#fff7f8;margin:18px 0;border-radius:22px;padding:26px;border-style:solid;border-width:1px}
+.planner-failed h2{margin-top:4px}
+.planner-catalog{margin-top:14px}
+.planner-warning{border-left:3px solid #9e3046;padding:6px 10px;background:#fff7f8;border-radius:8px;margin:10px 0}
+@media(max-width:720px){.planner-main .button,.planner-main button{flex:1 1 auto}.planner-failed{padding:21px}}
+
 .progress-fluency-split{border-top:1px dashed var(--edge);margin-top:10px;padding-top:8px}
 .progress-speed,.progress-continuity{margin:6px 0}
 .progress-fluency-meta,.progress-uncertainty,.progress-fluency-excluded,.progress-missing-acoustic{margin:6px 0}
