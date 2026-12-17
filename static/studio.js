@@ -7,7 +7,7 @@ const button = (label, action, id = '', primary = false) =>
 const tag = text => `<span class="tag">${esc(text)}</span>`;
 const storeKey = 'refire.studio.1';
 const markerKey = 'refire.studio.migration.1';
-let db = {notes:'', memories:[], history:[], cards:[], audio:true, preview:false, current:null, pending:[], evidence:[], recurring:null, progress:null, planner:null, oralReference:null};
+let db = {notes:'', memories:[], history:[], cards:[], audio:true, preview:false, current:null, pending:[], evidence:[], recurring:null, progress:null, planner:null, oralReference:null, tutor:null};
 let versions = {sessions:{}, reviews:{}, jobs:{}, cards:{}, preferences:0};
 let serverState = null;
 let connection;
@@ -32,6 +32,9 @@ let nextLoadedKey = null;
 let nextLoading = null;
 let nextFailedKey = null;
 let proposalIndex = 0;
+let tutorLoadedKey = null;
+let tutorLoading = null;
+let tutorFailedKey = null;
 let dueRefreshTimer = null;
 let recall = {cardId:'', from:'', doc:null, draft:'', loading:null, loaded:null,
   failed:null, error:'', recorder:null, timer:null};
@@ -281,6 +284,7 @@ function applyServer(payload) {
       : (payload.next && typeof payload.next === 'object' ? payload.next : null),
     oralReference: payload.oral_reference && typeof payload.oral_reference === 'object'
       ? payload.oral_reference : null,
+    tutor: payload.tutor && typeof payload.tutor === 'object' ? payload.tutor : null,
     unread: false
   };
   progressLoadedKey = null;
@@ -288,6 +292,8 @@ function applyServer(payload) {
   nextLoadedKey = null;
   nextFailedKey = null;
   proposalIndex = 0;
+  tutorLoadedKey = db.tutor && db.tutor.session_id ? db.tutor.session_id : null;
+  tutorFailedKey = null;
   oralInvitationDeferred = false;
   ensureModel();
 }
@@ -1083,10 +1089,15 @@ async function ensureRecall() {
 }
 function recallBackHash() {
   const from = hashParams().get('from') || recall.from || '';
-  return from === 'home' ? '#home' : '#library';
+  if (from === 'home') return '#home';
+  if (from === 'tutor') return '#chat';
+  return '#library';
 }
 function recallBackLabel() {
-  return recallBackHash() === '#home' ? 'Volver a Hoy' : 'Volver a Mi inglés';
+  const back = recallBackHash();
+  if (back === '#home') return 'Volver a Hoy';
+  if (back === '#chat') return 'Volver a Sam';
+  return 'Volver a Mi inglés';
 }
 function recallResultMessage(attempt, result) {
   const clue = Number(attempt.max_clue) || 0;
@@ -1428,7 +1439,7 @@ function practiceView() {
   const summaryBlock = doc.status !== 'open'
     ? `<section class="card practice-summary"><h2>Resumen</h2>
       <p>Intentos: ${summary.attempts || 0} · Respondidos: ${summary.answered || 0} · Saltados: ${summary.skipped || 0} · Errores: ${summary.errors || 0} · Ayudas: ${summary.aids || 0}</p>
-      <div class="actions"><a class="button primary" href="#practice">Volver a Practicar</a><a class="button" href="#home">Ir a Hoy</a></div></section>` : '';
+      <div class="actions"><a class="button primary" href="#practice">Volver a Practicar</a><a class="button" href="#home">Ir a Hoy</a>${db.tutor?.session_id ? button('Volver a Sam', 'tutor-return', db.tutor.session_id) : ''}</div></section>` : '';
   const comparison = doc.comparison && typeof doc.comparison === 'object'
     ? `<section class="card practice-comparison"><h2>Comparación de intentos</h2>
       <p><b>Cambio de tono:</b> ${doc.comparison.tone_changed ? 'sí' : 'no'} · <b>Cambio de significado:</b> ${doc.comparison.meaning_changed ? 'sí' : 'no'}</p>
@@ -1552,6 +1563,7 @@ function home() {
   return `<div class="row"><h1>¿Hablamos en inglés?</h1>${button('Hablar con Sam','tutor')}</div>
     <p class="sub">${db.history.length ? 'Tu próximo objetivo · ' + esc(focus) : 'Sam, tu profesor · Empieza con una conversación corta o elige una actividad propuesta.'}</p>
     ${openSessionCard()}
+    ${tutorHomeCard()}
     ${activeProposal() ? plannerCard() : plannerFallback()}
     ${plannerWarning()}`;
 }
@@ -1570,6 +1582,100 @@ function practice() {
       `<article class="card">${tag(s.kind)}<h3>${esc(s.title)}</h3><p>${esc(s.goal)}</p>
       <div class="actions">${button('Empezar →','start',i)}</div></article>`).join('')}</div>`;
 }
+function tutorPlanHtml(s) {
+  if (!s || !s.tutor) return '';
+  const tutor = db.tutor && db.tutor.session_id === s.id ? db.tutor : null;
+  if (!tutor) return '';
+  const plan = tutor.plan && typeof tutor.plan === 'object' ? tutor.plan : null;
+  const resume = tutor.resume && typeof tutor.resume === 'object' ? tutor.resume : null;
+  let html = '';
+  if (plan && ['offered', 'launched'].includes(plan.status) && Array.isArray(plan.options) && plan.options.length) {
+    const selected = plan.selected || plan.options.find(item => item.id === plan.selected_id) || plan.options[0];
+    const index = Number.isInteger(plan.selected_index) && plan.selected_index >= 0 ? plan.selected_index : 0;
+    const budget = plan.minutes != null ? plan.minutes + ' min' : 'sin límite';
+    const options = plan.options.map((item, i) => {
+      const active = item.id === selected?.id;
+      return `<li class="${active ? 'plan-option active' : 'plan-option'}" data-option="${esc(item.id || '')}">` +
+        `<b>${esc(item.title || '')}</b> <small>${esc(String(item.estimated_minutes ?? 0))} min` +
+        (active ? ' · elegida' : '') + `</small></li>`;
+    }).join('');
+    html += `<section class="card tutor-plan" id="tutor-plan" data-plan="${esc(plan.id || '')}">` +
+      `<div class="planner-head">${tag('Plan de práctica')}` +
+      `<span class="badge">${esc(budget)} · ${esc(String(index + 1))} de ${esc(String(plan.options.length))}</span></div>` +
+      `<h2>${esc(plan.topic ? 'Plan para ' + plan.topic : 'Tu plan de práctica')}</h2>` +
+      `<p class="tutor-plan-summary">${esc(plan.summary || '')}</p>` +
+      (selected ? `<div class="tutor-plan-selected"><h3>${esc(selected.title || '')}</h3>` +
+        `<p><b>Objetivo:</b> ${esc(selected.objective || '')}</p>` +
+        `<p class="sub"><b>Duración:</b> ${esc(String(selected.estimated_minutes ?? 0))} min · ` +
+        `<b>Motivo:</b> ${esc(selected.reason || '')}</p>` +
+        ((selected.evidence_refs || []).length ? `<div class="planner-evidence"><h3>Referencias de evidencia</h3>${plannerRefsHtml(selected.evidence_refs)}</div>` : '') +
+        `</div>` : '') +
+      `<div class="tutor-plan-options"><h3>Opciones del plan</h3><ul>${options}</ul></div>` +
+      `<p class="sub tutor-plan-budget">Presupuesto: ${esc(budget)}. Cambiar una opción conserva el presupuesto.</p>` +
+      `<div class="actions planner-main">` +
+      `${button('Iniciar', 'tutor-plan-start', (plan.id || '') + '|' + (selected?.id || ''), true)}` +
+      `${button('Cambiar', 'tutor-plan-change', plan.id || '')}` +
+      `${button('Posponer', 'tutor-plan-postpone', plan.id || '')}` +
+      `</div></section>`;
+  } else if (plan && ['postponed', 'cancelled'].includes(plan.status)) {
+    html += `<section class="card tutor-plan tutor-plan-off" id="tutor-plan">` +
+      `<div class="planner-head">${tag('Plan de práctica')}` +
+      `<span class="badge">${esc(plan.status === 'cancelled' ? 'Cancelado' : 'Pospuesto')}</span></div>` +
+      `<p class="sub">Tu conversación con Sam sigue aquí; el plan no abre ninguna actividad hasta que lo pidas de nuevo.</p></section>`;
+  }
+  if (resume && ['completed', 'cancelled', 'missing'].includes(resume.status)) {
+    const next = resume.next_block && typeof resume.next_block === 'object' ? resume.next_block : null;
+    html += `<section class="card tutor-resume" id="tutor-resume">` +
+      `<div class="planner-head">${tag('Al volver con Sam')}` +
+      `<span class="badge ${resume.status === 'completed' ? 'badge-accepted' : resume.status === 'cancelled' ? '' : 'badge-pending'}">` +
+      esc(resume.status === 'completed' ? 'Terminada' : resume.status === 'cancelled' ? 'Cancelada' : 'No disponible') +
+      `</span></div>` +
+      `<h2>Resultado</h2><p class="tutor-resume-summary">${esc(resume.summary || '')}</p>` +
+      (next ? `<div class="tutor-next-block"><h3>Siguiente bloque: ${esc(next.title || '')}</h3>` +
+        `<p>${esc(next.objective || '')}</p>` +
+        `<p class="sub">${esc(String(next.estimated_minutes ?? 0))} min · ${esc(next.reason || '')}</p>` +
+        `<div class="actions planner-main">${button('Empezar siguiente bloque', 'tutor-plan-start', (resume.plan_id || plan?.id || '') + '|' + (next.id || ''), true)}</div></div>` : '') +
+      `</section>`;
+  }
+  return html;
+}
+function setTutorPlan(plan, sessionId) {
+  const sid = sessionId || plan?.session_id || db.current?.id || db.tutor?.session_id || '';
+  const previous = db.tutor && db.tutor.session_id === sid ? db.tutor : null;
+  db.tutor = {session_id: sid, plan: plan || null, resume: previous?.resume || null,
+    controls: plan?.controls || []};
+  tutorLoadedKey = sid;
+  tutorFailedKey = null;
+}
+function tutorHomeCard() {
+  if (!db.tutor || !db.tutor.session_id) return '';
+  if (db.current && db.current.id === db.tutor.session_id) return '';
+  return `<section class="card tutor-home-card" id="tutor-home">` +
+    `<div class="planner-head">${tag('Conversación con Sam')}<span class="badge">En pausa</span></div>` +
+    `<p class="sub">Tu diálogo con Sam sigue guardado; vuelve a él sin perder el hilo.</p>` +
+    `<div class="actions planner-main">${button('Volver a Sam', 'tutor-return', db.tutor.session_id, true)}</div></section>`;
+}
+async function ensureTutorPlan() {
+  if (route() !== 'chat' || !db.current || !db.current.tutor) return;
+  const sid = db.current.id;
+  if (tutorLoadedKey === sid || tutorLoading === sid || tutorFailedKey === sid) return;
+  tutorLoading = sid;
+  try {
+    const payload = await fetchJson('/api/studio/tutor-plan?session_id=' + encodeURIComponent(sid));
+    if (route() !== 'chat' || !db.current || db.current.id !== sid) return;
+    db.tutor = {session_id: sid, plan: payload.plan || null,
+      resume: payload.resume || null, controls: payload.controls || []};
+    tutorLoadedKey = sid;
+    tutorFailedKey = null;
+  } catch (error) {
+    tutorFailedKey = sid;
+    if (!db.tutor || db.tutor.session_id !== sid) db.tutor = {session_id: sid, plan: null, resume: null, controls: []};
+    notice(error.message || 'No se pudo cargar el plan de práctica.');
+  } finally {
+    if (tutorLoading === sid) tutorLoading = null;
+    if (route() === 'chat' && db.current && db.current.id === sid) render();
+  }
+}
 function chat() {
   const s = db.current;
   if (!s) return home();
@@ -1579,6 +1685,7 @@ function chat() {
   return `<div class="narrow">${tag(s.kind + '  /  ' + Math.floor(s.lines.length/2) + ' turnos')}
     <a class="sub" href="#settings">${esc(modelLabel(db.model))} · Cambiar modelo</a>
     <h2>${esc(s.title)}</h2><p>${esc(s.goal)}</p>
+    ${tutorPlanHtml(s)}
     <div class="dialogue" id="log" aria-live="polite">${s.lines.map((l,i)=>{
       const speech = s.turnMeta?.[i]?.speech;
       const speechLine = i%2 && speech && typeof speech === 'object'
@@ -3100,6 +3207,7 @@ function render() {
   }
   if (route()==='home') { void ensureNext(); scheduleDueRefresh(); }
   else { clearTimeout(dueRefreshTimer); dueRefreshTimer = null; }
+  if (route()==='chat' && db.current && db.current.tutor) void ensureTutorPlan();
   if (route()==='recall') void ensureRecall();
   if (route()==='practice' && hashParams().get('activity')) {
     void ensurePractice();
@@ -3276,6 +3384,13 @@ async function send(s) {
   s.turnMeta[index] = {...(s.turnMeta[index]||{}), created_at:now, model:reply.model, ms:reply.ms};
   if (Array.isArray(reply.references) && reply.references.length) s.turnMeta[index].references = reply.references;
   if (reply.uncertainty && typeof reply.uncertainty === 'object') s.turnMeta[index].uncertainty = reply.uncertainty;
+  if (s.tutor) {
+    const previousTutor = db.tutor && db.tutor.session_id === s.session ? db.tutor : null;
+    db.tutor = {session_id: s.session, plan: reply.plan || null,
+      resume: previousTutor?.resume || null, controls: reply.controls || []};
+    tutorLoadedKey = s.session;
+    tutorFailedKey = null;
+  }
   s.pendingSpeech = null;
   s.draft = '';
   s.updatedAt = now;
@@ -3753,6 +3868,61 @@ async function act(action,id) {
     case 'next-reload':
       invalidatePlanner();
       return render();
+    case 'tutor-plan-start': {
+      const [planId, optionId] = String(id || '').split('|');
+      if (!planId || !optionId) throw Error('Falta la opción del plan.');
+      const result = await fetchJson('/api/studio/tutor-plan', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({action:'start', plan_id:planId, option_id:optionId})
+      });
+      if (result.plan) setTutorPlan(result.plan, result.plan.session_id);
+      if (!result.executed) {
+        notice(result.message || 'Esa actividad ya no está disponible; te propongo otra.');
+        return render();
+      }
+      const fresh = await getServerState();
+      applyServer(fresh);
+      tutorLoadedKey = null;
+      const href = result.href || '#chat';
+      if (location.hash === href) render();
+      else location.hash = href;
+      return;
+    }
+    case 'tutor-plan-change': {
+      const result = await fetchJson('/api/studio/tutor-plan', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({action:'change', plan_id:id})
+      });
+      if (result.plan) setTutorPlan(result.plan, result.plan.session_id);
+      notice(result.changed
+        ? 'Otra actividad del plan; se conserva el tiempo disponible.'
+        : 'No hay más actividades disponibles ahora.');
+      return render();
+    }
+    case 'tutor-plan-postpone': {
+      const result = await fetchJson('/api/studio/tutor-plan', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({action:'postpone', plan_id:id})
+      });
+      if (result.plan) setTutorPlan(result.plan, result.plan.session_id);
+      notice('Plan pospuesto. Puedes seguir hablando con Sam.');
+      return render();
+    }
+    case 'tutor-return': {
+      const sessionId = id || db.tutor?.session_id || '';
+      if (!sessionId) throw Error('No hay conversación con Sam para retomar.');
+      await fetchJson('/api/studio/tutor-plan', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({action:'resume', session_id:sessionId})
+      });
+      const fresh = await getServerState();
+      applyServer(fresh);
+      tutorLoadedKey = null;
+      notice('Volvemos a tu conversación con Sam.');
+      if (location.hash === '#chat') render();
+      else location.hash = '#chat';
+      return;
+    }
     case 'start': return begin(catalog[id]);
     case 'resume': return go('chat');
     case 'filter': filter=id;return go('practice');
@@ -4271,6 +4441,7 @@ window.onhashchange=()=>{
     practiceState.failed = null; practiceState.error = ''; practiceState.hint = '';
   }
   if (route()==='progress') { progressLoadedKey = null; progressFailedKey = null; }
+  if (route()==='chat') { tutorLoadedKey = null; tutorFailedKey = null; }
   if (route()==='home') invalidatePlanner();
   render();
   window.scrollTo(0,0);

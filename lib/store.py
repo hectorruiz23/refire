@@ -332,6 +332,9 @@ def _decode_alternatives(raw) -> list[str]:
 class StudioStore:
     """Almacén con una conexión SQLite por hilo y transacciones explícitas."""
 
+    TUTOR_PLAN_STATUSES = ("offered", "launched", "postponed", "cancelled")
+    TUTOR_LAUNCH_STATUSES = ("opened", "completed", "cancelled", "missing")
+
     def __init__(self, path=None):
         self.path = Path(path).expanduser() if path is not None else config.studio_path()
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -565,6 +568,33 @@ class StudioStore:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_transfer_attempts_session "
                 "ON transfer_attempts(session_id)"
+            )
+            # RF-33: planes propuestos desde la conversación con Sam y puntos de
+            # retorno idempotentes al abrir una actividad. El detalle vive en
+            # ``data`` (JSON), sin cambiar SCHEMA_VERSION.
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS tutor_plans ("
+                "id TEXT PRIMARY KEY, session_id TEXT NOT NULL DEFAULT '', "
+                "status TEXT NOT NULL DEFAULT 'offered', data TEXT NOT NULL DEFAULT '{}', "
+                "created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, "
+                "version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1))"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_tutor_plans_session "
+                "ON tutor_plans(session_id, updated_at DESC, id DESC)"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS tutor_launches ("
+                "id TEXT PRIMARY KEY, plan_id TEXT NOT NULL, "
+                "session_id TEXT NOT NULL DEFAULT '', action_id TEXT NOT NULL, "
+                "status TEXT NOT NULL DEFAULT 'opened', data TEXT NOT NULL DEFAULT '{}', "
+                "created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, "
+                "version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1), "
+                "UNIQUE (plan_id, action_id))"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_tutor_launches_session "
+                "ON tutor_launches(session_id, updated_at DESC, id DESC)"
             )
 
     def schema_versions(self) -> list[int]:
@@ -2308,9 +2338,224 @@ class StudioStore:
             )
             return cursor.rowcount > 0
 
+    @staticmethod
+    def _tutor_plan_row(conn, plan_id):
+        return conn.execute(
+            "SELECT * FROM tutor_plans WHERE id = ?", (plan_id,)
+        ).fetchone()
+
+    @staticmethod
+    def _tutor_plan_out(row) -> dict:
+        item = dict(row)
+        raw = item.pop("data", "{}")
+        try:
+            data = json.loads(raw) if raw else {}
+        except (TypeError, json.JSONDecodeError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        data.update({
+            "id": item["id"],
+            "session_id": item["session_id"],
+            "status": item["status"],
+            "created_at": item["created_at"],
+            "updated_at": item["updated_at"],
+            "version": item["version"],
+        })
+        return data
+
+    def save_tutor_plan(self, data: dict, expected_version=None) -> dict:
+        if not isinstance(data, dict):
+            raise InvalidRecord("El plan de conversación debe ser un objeto.")
+        plan_id = _identifier(data.get("id"), "id")
+        session_id = _text(data.get("session_id"), "session_id", "")
+        status = _text(data.get("status"), "status", "offered")
+        if status not in self.TUTOR_PLAN_STATUSES:
+            raise InvalidRecord("El estado del plan de conversación no es válido.")
+        payload = dict(data)
+        for key in ("id", "session_id", "status", "created_at", "updated_at", "version"):
+            payload.pop(key, None)
+        try:
+            encoded = json.dumps(payload, ensure_ascii=False)
+        except (TypeError, ValueError) as exc:
+            raise InvalidRecord("El plan de conversación debe ser JSON válido.") from exc
+        try:
+            with self._write() as conn:
+                existing = self._tutor_plan_row(conn, plan_id)
+                if existing is None:
+                    if expected_version is not None and int(expected_version) != 0:
+                        raise VersionConflict("tutor_plan", plan_id, expected_version, None)
+                    created_at = _timestamp(data.get("created_at"))
+                    updated_at = _timestamp(data.get("updated_at"), created_at)
+                    conn.execute(
+                        "INSERT INTO tutor_plans (id, session_id, status, data, "
+                        "created_at, updated_at, version) VALUES (?, ?, ?, ?, ?, ?, 1)",
+                        (plan_id, session_id, status, encoded, created_at, updated_at),
+                    )
+                    return {"id": plan_id, "status": "created", "version": 1}
+                current = existing["version"]
+                if expected_version is not None and int(expected_version) != current:
+                    raise VersionConflict("tutor_plan", plan_id, expected_version, current)
+                updated_at = _timestamp(data.get("updated_at"))
+                conn.execute(
+                    "UPDATE tutor_plans SET session_id = ?, status = ?, data = ?, "
+                    "updated_at = ?, version = ? WHERE id = ? AND version = ?",
+                    (session_id, status, encoded, updated_at, current + 1,
+                     plan_id, current),
+                )
+                return {"id": plan_id, "status": "updated", "version": current + 1}
+        except sqlite3.IntegrityError as exc:
+            raise InvalidRecord(str(exc)) from exc
+
+    def get_tutor_plan(self, plan_id: str):
+        with self._read() as conn:
+            row = self._tutor_plan_row(conn, plan_id)
+            return self._tutor_plan_out(row) if row is not None else None
+
+    def list_tutor_plans(self, session_id=None, status=None) -> list[dict]:
+        with self._read() as conn:
+            clauses = []
+            params = []
+            if session_id is not None:
+                clauses.append("session_id = ?")
+                params.append(session_id)
+            if status is not None:
+                clauses.append("status = ?")
+                params.append(status)
+            where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+            rows = conn.execute(
+                "SELECT * FROM tutor_plans" + where
+                + " ORDER BY updated_at DESC, created_at DESC, id DESC",
+                params,
+            ).fetchall()
+            return [self._tutor_plan_out(row) for row in rows]
+
+    def delete_tutor_plan(self, plan_id: str) -> bool:
+        with self._write() as conn:
+            cursor = conn.execute("DELETE FROM tutor_plans WHERE id = ?", (plan_id,))
+            return cursor.rowcount > 0
+
+    @staticmethod
+    def _tutor_launch_row(conn, launch_id):
+        return conn.execute(
+            "SELECT * FROM tutor_launches WHERE id = ?", (launch_id,)
+        ).fetchone()
+
+    @staticmethod
+    def _tutor_launch_out(row) -> dict:
+        item = dict(row)
+        raw = item.pop("data", "{}")
+        try:
+            data = json.loads(raw) if raw else {}
+        except (TypeError, json.JSONDecodeError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        data.update({
+            "id": item["id"],
+            "plan_id": item["plan_id"],
+            "session_id": item["session_id"],
+            "action_id": item["action_id"],
+            "status": item["status"],
+            "created_at": item["created_at"],
+            "updated_at": item["updated_at"],
+            "version": item["version"],
+        })
+        return data
+
+    def save_tutor_launch(self, data: dict, expected_version=None) -> dict:
+        if not isinstance(data, dict):
+            raise InvalidRecord("El lanzamiento debe ser un objeto.")
+        launch_id = _identifier(data.get("id"), "id")
+        plan_id = _identifier(data.get("plan_id"), "plan_id")
+        action_id = _identifier(data.get("action_id"), "action_id")
+        session_id = _text(data.get("session_id"), "session_id", "")
+        status = _text(data.get("status"), "status", "opened")
+        if status not in self.TUTOR_LAUNCH_STATUSES:
+            raise InvalidRecord("El estado del lanzamiento no es válido.")
+        payload = dict(data)
+        for key in ("id", "plan_id", "session_id", "action_id", "status",
+                    "created_at", "updated_at", "version"):
+            payload.pop(key, None)
+        try:
+            encoded = json.dumps(payload, ensure_ascii=False)
+        except (TypeError, ValueError) as exc:
+            raise InvalidRecord("El lanzamiento debe ser JSON válido.") from exc
+        try:
+            with self._write() as conn:
+                existing = self._tutor_launch_row(conn, launch_id)
+                if existing is None:
+                    if expected_version is not None and int(expected_version) != 0:
+                        raise VersionConflict("tutor_launch", launch_id, expected_version, None)
+                    created_at = _timestamp(data.get("created_at"))
+                    updated_at = _timestamp(data.get("updated_at"), created_at)
+                    conn.execute(
+                        "INSERT INTO tutor_launches (id, plan_id, session_id, action_id, "
+                        "status, data, created_at, updated_at, version) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)",
+                        (launch_id, plan_id, session_id, action_id, status,
+                         encoded, created_at, updated_at),
+                    )
+                    return {"id": launch_id, "status": "created", "version": 1}
+                current = existing["version"]
+                if expected_version is not None and int(expected_version) != current:
+                    raise VersionConflict("tutor_launch", launch_id, expected_version, current)
+                updated_at = _timestamp(data.get("updated_at"))
+                conn.execute(
+                    "UPDATE tutor_launches SET plan_id = ?, session_id = ?, action_id = ?, "
+                    "status = ?, data = ?, updated_at = ?, version = ? "
+                    "WHERE id = ? AND version = ?",
+                    (plan_id, session_id, action_id, status, encoded, updated_at,
+                     current + 1, launch_id, current),
+                )
+                return {"id": launch_id, "status": "updated", "version": current + 1}
+        except sqlite3.IntegrityError as exc:
+            raise InvalidRecord(str(exc)) from exc
+
+    def get_tutor_launch(self, launch_id: str):
+        with self._read() as conn:
+            row = self._tutor_launch_row(conn, launch_id)
+            return self._tutor_launch_out(row) if row is not None else None
+
+    def find_tutor_launch(self, plan_id: str, action_id: str):
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT * FROM tutor_launches WHERE plan_id = ? AND action_id = ?",
+                (plan_id, action_id),
+            ).fetchone()
+            return self._tutor_launch_out(row) if row is not None else None
+
+    def list_tutor_launches(self, plan_id=None, session_id=None, status=None) -> list[dict]:
+        with self._read() as conn:
+            clauses = []
+            params = []
+            if plan_id is not None:
+                clauses.append("plan_id = ?")
+                params.append(plan_id)
+            if session_id is not None:
+                clauses.append("session_id = ?")
+                params.append(session_id)
+            if status is not None:
+                clauses.append("status = ?")
+                params.append(status)
+            where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+            rows = conn.execute(
+                "SELECT * FROM tutor_launches" + where
+                + " ORDER BY updated_at DESC, created_at DESC, id DESC",
+                params,
+            ).fetchall()
+            return [self._tutor_launch_out(row) for row in rows]
+
+    def delete_tutor_launch(self, launch_id: str) -> bool:
+        with self._write() as conn:
+            cursor = conn.execute("DELETE FROM tutor_launches WHERE id = ?", (launch_id,))
+            return cursor.rowcount > 0
+
     def clear_state(self) -> None:
         """Vacía todas las tablas del estudio en una sola transacción."""
         with self._write() as conn:
+            conn.execute("DELETE FROM tutor_launches")
+            conn.execute("DELETE FROM tutor_plans")
             conn.execute("DELETE FROM transfer_attempts")
             conn.execute("DELETE FROM practice_sessions")
             conn.execute("DELETE FROM oral_evaluations")

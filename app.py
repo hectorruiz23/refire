@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from lib import (  # noqa: E402
     agent, audio, coach, config, memory, oral_reference, reviews, session, shadow,
-    shadow_youtube, speech, srs, store, studio, talk, text, transfer, vault,
+    shadow_youtube, speech, srs, store, studio, talk, text, transfer, tutor_plan, vault,
 )
 
 MAX_BODY = 4 * 1024 * 1024
@@ -258,6 +258,16 @@ class Handler(BaseHTTPRequestHandler):
                     )
                 return self._json(200, {"ok": True, "planner": payload,
                                         "next": payload, **payload})
+            if path in ("/api/studio/tutor-plan", "/api/studio/tutor_plan",
+                        "/api/studio/plan", "/api/studio/planning"):
+                query = parse_qs(urlparse(self.path).query)
+                session_id = (query.get("session_id") or query.get("session") or [None])[0]
+                plan_id = (query.get("plan_id") or query.get("plan") or [None])[0]
+                with store.open_studio() as studio_store:
+                    payload = tutor_plan.plan_payload(
+                        studio_store, session_id=session_id, plan_id=plan_id,
+                    )
+                return self._json(200, {"ok": True, **payload})
             if path == "/api/studio/evidence":
                 with store.open_studio() as studio_store:
                     payload = studio.evidence_payload(studio_store)
@@ -447,6 +457,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(exc.status, exc.code, exc.detail, counts=exc.counts)
         except studio.StudioError as exc:
             return self._error(exc.status, exc.code, exc.detail)
+        except tutor_plan.TutorPlanError as exc:
+            return self._error(exc.status, exc.code, exc.detail)
         except oral_reference.OralReferenceError as exc:
             return self._error(exc.status, exc.code, exc.detail, **exc.extra)
         except transfer.TransferError as exc:
@@ -503,9 +515,11 @@ class Handler(BaseHTTPRequestHandler):
                                     session_id=body.get("session"),
                                     goal=body.get("goal"),
                                 )
-                            body = dict(body)
-                            body["memory"] = selected
-                        result = coach.handle(action, body)
+                                body = dict(body)
+                                body["memory"] = selected
+                                result = coach.handle(action, body, studio_store)
+                        else:
+                            result = coach.handle(action, body)
                 except coach.Problem as exc:
                     raise ApiError(exc.status, exc.code, str(exc)) from exc
                 return self._json(200, {"ok": True, **result})
@@ -528,6 +542,20 @@ class Handler(BaseHTTPRequestHandler):
                 body = self._json_body()
                 with store.open_studio() as studio_store:
                     payload = studio.save_state(studio_store, body)
+                return self._json(200, {"ok": True, **payload})
+            if path in ("/api/studio/tutor-plan", "/api/studio/tutor_plan",
+                        "/api/studio/plan", "/api/studio/planning") or (
+                path.startswith("/api/studio/tutor-plan/")
+                and path.rsplit("/", 1)[-1] in (
+                    "propose", "change", "start", "postpone", "cancel", "resume"
+                )
+            ):
+                body = self._json_body()
+                if path.startswith("/api/studio/tutor-plan/") and "action" not in body:
+                    body = dict(body)
+                    body["action"] = path.rsplit("/", 1)[-1]
+                with store.open_studio() as studio_store:
+                    payload = tutor_plan.handle(studio_store, body)
                 return self._json(200, {"ok": True, **payload})
             if path in ("/api/studio/memory", "/api/studio/memories"):
                 body = self._json_body()
@@ -684,6 +712,8 @@ class Handler(BaseHTTPRequestHandler):
         except studio.ImportConfirmationRequired as exc:
             return self._error(exc.status, exc.code, exc.detail, counts=exc.counts)
         except studio.StudioError as exc:
+            return self._error(exc.status, exc.code, exc.detail)
+        except tutor_plan.TutorPlanError as exc:
             return self._error(exc.status, exc.code, exc.detail)
         except oral_reference.OralReferenceError as exc:
             return self._error(exc.status, exc.code, exc.detail, **exc.extra)

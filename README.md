@@ -109,7 +109,15 @@ solo tras pedirte confirmación. En modo profesor Sam recibe un contexto acotado
 y recencia con esos recuerdos y la evidencia relevante recuperada por id, nunca toda la
 base; las respuestas que citan evidencia enlazan con el turno original. El personaje de
 las escenas no recibe notas ni recuerdos privados. Si preguntas por tu progreso sin una
-muestra comparable, Sam lo reconoce sin inventar una tendencia.
+muestra comparable, Sam lo reconoce sin inventar una tendencia. En la conversación puedes
+pedir una práctica o decir cuánto tiempo tienes: Sam propone un plan de actividades
+disponibles que caben en ese tiempo, con la respuesta hablada separada de los controles
+Iniciar, Cambiar y Posponer. Cambiar una opción conserva el presupuesto y nada se abre
+hasta que lo eliges. Al iniciar se guarda el punto de retorno a la conversación; al
+terminar o cancelar la actividad vuelves al mismo diálogo con un resumen del resultado y
+el siguiente bloque. Solo se aceptan acciones e ids presentes en la lista cerrada de
+candidatos del planificador; se rechazan URLs, comandos, acciones desconocidas y cualquier
+control del personaje de una simulación.
 
 En Preferencias puedes elegir para conversar entre GLM 5.3 Flash (predeterminado), DeepSeek V4.1 Flash o
 Muse Ember 1.1. El estudio se conecta directamente a OpenCode Go con OPENCODE_GO_API_KEY
@@ -261,6 +269,8 @@ Todo JSON UTF-8. Errores: `{"ok": false, "error": "<código>", "detail": "..."}`
 | POST | `/api/studio/practice` | `{action: start\|answer\|retry\|skip\|next\|correct\|help\|complete\|abandon, session_id, …}` |
 | GET | `/api/studio/transfer` | segundo intento y transferencia enlazados; `?review_id=…&session_id=…&attempt_id=…&kind=…` |
 | POST | `/api/studio/transfer` | `{action: second_attempt\|transfer\|retry\|start\|answer\|help\|complete\|abandon\|safe_prompt\|correct, review_id/attempt_id, …}` |
+| GET | `/api/studio/tutor-plan` | plan activo y resumen de retorno de Sam; `?session_id=…` o `?plan_id=…` |
+| POST | `/api/studio/tutor-plan` | `{action: propose\|change\|start\|postpone\|cancel\|resume, plan_id, option_id, session_id, minutes, …}` |
 
 `static/` se sirve tal cual si existe (`/`, `/app.js`, `/static/…`). Sin `static/index.html`,
 `GET /` devuelve 404 y la API sigue funcionando.
@@ -294,6 +304,7 @@ lib/oral_reference.py  referencia oral inicial, repetición y comparación (RF-3
 lib/recall.py          recuperación con pistas graduadas y calendario de Mi inglés (RF-29)
 lib/practice.py        reformular, explicar sin palabras y rápidas con evaluación local (RF-30)
 lib/transfer.py        segundo intento y transferencia enlazados a una revisión (RF-31)
+lib/tutor_plan.py      plan de práctica desde la conversación, lanzamiento y retorno (RF-33)
 lib/audio.py           multipart + faster-whisper opcional + pausas en WAV
 lib/speech.py          medición local del habla: voz, pausas y ritmo (docs/speech-metrics.md)
 lib/shadow.py          banco de frases, tomas y llamada al analizador (curvas)
