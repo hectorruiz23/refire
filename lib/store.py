@@ -619,13 +619,19 @@ class StudioStore:
                 }
                 for index, line in enumerate(raw_lines)
             ]
-        old_authors = {
-            row["position"]: row["author"]
+        old_turns = {
+            row["position"]: {
+                "author": row["author"],
+                "content": row["content"],
+                "created_at": row["created_at"],
+            }
             for row in conn.execute(
-                "SELECT position, author FROM turns WHERE session_id = ?",
+                "SELECT position, author, content, created_at FROM turns "
+                "WHERE session_id = ?",
                 (session_id,),
             )
         }
+        same_length = bool(old_turns) and len(raw_turns) == len(old_turns)
         old_measurements = {}
         for row in conn.execute(
             "SELECT position, metrics FROM speech_measurements WHERE session_id = ?",
@@ -639,6 +645,7 @@ class StudioStore:
                 old_measurements[row["position"]] = parsed
         conn.execute("DELETE FROM speech_measurements WHERE session_id = ?", (session_id,))
         conn.execute("DELETE FROM turns WHERE session_id = ?", (session_id,))
+        consumed_measurements = set()
         for index, turn in enumerate(raw_turns):
             if not isinstance(turn, dict):
                 raise InvalidRecord("Cada turno debe ser un objeto.")
@@ -670,9 +677,42 @@ class StudioStore:
             supplied = turn.get("speech")
             if isinstance(supplied, dict):
                 measurement = speech.accepted(supplied, content, turn_id=index)
-            elif index in old_measurements and old_authors.get(index) == "user":
+            elif old_measurements:
                 # Editar solo el texto conserva los silencios y recalcula el numerador.
-                measurement = speech.accepted(old_measurements[index], content, turn_id=index)
+                # Si la lista encoge o cambia de posición (deshacer un turno), una
+                # medición antigua solo se reutiliza para el mismo turno por texto;
+                # nunca se reasigna a otro turno por el índice.
+                source = None
+                if (same_length
+                        and old_turns.get(index, {}).get("author") == "user"
+                        and index in old_measurements
+                        and index not in consumed_measurements):
+                    source = index
+                else:
+                    candidates = [
+                        position for position in sorted(old_measurements)
+                        if position not in consumed_measurements
+                        and old_turns.get(position, {}).get("author") == "user"
+                        and old_turns.get(position, {}).get("content") == content
+                    ]
+                    if candidates:
+                        same_index = [position for position in candidates
+                                      if position == index]
+                        if same_index:
+                            source = same_index[0]
+                        else:
+                            same_time = [
+                                position for position in candidates
+                                if created_at is not None
+                                and old_turns.get(position, {}).get("created_at")
+                                == created_at
+                            ]
+                            source = (same_time or candidates)[0]
+                if source is not None:
+                    consumed_measurements.add(source)
+                    measurement = speech.accepted(
+                        old_measurements[source], content, turn_id=index
+                    )
             if measurement is not None:
                 self._write_measurement(conn, session_id, index, measurement)
 

@@ -1169,7 +1169,8 @@ def state_payload(store_obj) -> dict:
         }
     return {"state": state, "versions": versions, "recurring": recurring,
             "progress": evolution, "evolution": evolution,
-            "planner": next_practice, "next": next_practice}
+            "planner": next_practice, "next": next_practice,
+            "fluency": evolution.get("fluency")}
 
 
 def _incoming_sessions(state):
@@ -1836,6 +1837,7 @@ def evidence_payload(store_obj) -> dict:
     doc["evolution"] = payload.get("progress", {})
     doc["planner"] = payload.get("planner", {})
     doc["next"] = payload.get("planner", {})
+    doc["fluency"] = payload.get("fluency") or (payload.get("progress") or {}).get("fluency")
     return doc
 
 
@@ -1905,9 +1907,9 @@ def recurrence_payload(store_obj, *, window=None, min_sample=None, family=None,
         raise InvalidQuery(str(exc)) from exc
 
 
-def progress_payload(store_obj, *, period=None, modality=None, window=None,
-                     min_sample=None, from_date=None, to_date=None) -> dict:
-    """Consulta de evolución del alumno con ejemplos y fuentes comparables (RF-26)."""
+def progress_payload(store_obj, *, period=None, modality=None, task_type=None,
+                     window=None, min_sample=None, from_date=None, to_date=None) -> dict:
+    """Consulta de evolución del alumno con ejemplos y fuentes comparables (RF-26/RF-35)."""
     try:
         return progress.build(
             store_obj.list_reviews(status="done"),
@@ -1916,6 +1918,7 @@ def progress_payload(store_obj, *, period=None, modality=None, window=None,
             evidence=store_obj.list_evidence(),
             period=period,
             modality=modality,
+            task_type=task_type,
             window=window if window is not None else progress.DEFAULT_WINDOW,
             min_sample=(
                 min_sample if min_sample is not None else progress.DEFAULT_MIN_SAMPLE

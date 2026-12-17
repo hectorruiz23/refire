@@ -152,3 +152,14 @@ meter::-webkit-meter-optimum-value{background:var(--accent)}
 .planner-catalog{margin-top:14px}
 .planner-warning{border-left:3px solid #9e3046;padding:6px 10px;background:#fff7f8;border-radius:8px;margin:10px 0}
 @media(max-width:720px){.planner-main .button,.planner-main button{flex:1 1 auto}.planner-failed{padding:21px}}
+
+.progress-fluency-split{border-top:1px dashed var(--edge);margin-top:10px;padding-top:8px}
+.progress-speed,.progress-continuity{margin:6px 0}
+.progress-fluency-meta,.progress-uncertainty,.progress-fluency-excluded,.progress-missing-acoustic{margin:6px 0}
+.progress-fluency-groups{margin-top:10px;border-top:1px dashed var(--edge);padding-top:8px}
+.progress-fluency-groups ul{margin:6px 0;padding-left:18px}
+.progress-fluency-groups li{margin:4px 0}
+.progress-task-type-filters .button{padding:7px 13px;font-size:14px}
+.progress-example-speech{display:block;margin:4px 0}
+.progress-evidence-speech{border-left:3px solid var(--accent);margin:8px 0;padding:2px 0 2px 12px}
+.turn-speech{display:block;margin:6px 0 0;color:#555;font-size:13px}

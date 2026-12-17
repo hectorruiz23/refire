@@ -83,3 +83,41 @@ campos acústicos se conservan cuando el audio es legible aunque falte el texto.
 - Los agregados se guardan en `speech_measurements` de `studio.sqlite3`,
   enlazados a `session_id` + `position` (id del turno), sin audio bruto. Un
   turno de Sam o escrito no deja fila.
+
+
+## Agregación y comparación por situación (RF-35)
+
+`lib/fluency.py` agrega las muestras válidas de turnos grabados del alumno y las
+expone en la dimensión `fluency` de Progreso. No guarda estado: se recalcula en
+cada lectura a partir de las mediciones vigentes.
+
+- **Totales ponderados**: `words_per_minute = total_palabras / total_useful_duration_s * 60`
+  y `articulation_rate = total_palabras / total_speech_duration_s * 60`. Nunca se
+  promedian tasas por sesión ni se mezclan palabras del interlocutor en el numerador.
+- **Velocidad y continuidad separadas**: `speed` lleva palabras/minuto y tasa de
+  articulación con sus denominadores; `continuity` lleva pausas, segmentos,
+  duración media de segmento y proporción de habla. Una pausa no identifica su
+  causa ni demuestra un bloqueo (`blockage_inferred = false`). La velocidad no se
+  convierte en calificación de nivel: `speed.level`, `speed.c1_equivalent` y el
+  `score` de la dimensión son `null`.
+- **Unidades, fecha, duración y muestra**: `units`, `dates`/`from`/`to`,
+  `duration` y `fluency_sample_size` (`turns`, `sessions`, `words`, duraciones)
+  acompañan a los totales; cada ejemplo conserva `session_id`, `turn`/`turn_id`,
+  fecha, `task_type`, `modality`, duración, palabras y pausas.
+- **Tipo de tarea y modalidad**: cada sesión toma su tipo de `task_type` o `kind`
+  (con la revisión como respaldo). Progreso acepta `task_type`/`kind` como filtro
+  abierto y devuelve `task_type_comparisons`/`by_task_type` y
+  `modality_comparisons`/`by_modality` con los mismos totales ponderados.
+- **Exclusiones**: quedan fuera de la muestra acústica los turnos escritos (sin
+  medición), el audio del interlocutor, las mediciones con `quality != ok` o
+  `valid = false` (silencios sin señal, truncados, etc.) y los turnos deshechos.
+  `missing_acoustic` enumera las sesiones sin muestra válida y qué falta para
+  comparar; `excluded` resume los recuentos descartados.
+- **Edición y deshacer**: `speech.accepted` recalcula el numerador desde el texto
+  aceptado actual conservando duraciones y silencios; si se edita el texto de un
+  turno no se vuelve a medir el sonido. Al deshacer un turno su medición se
+  elimina y deja de sumar en totales y tasas.
+- **Incertidumbre**: `uncertainty` marca la estimación como orientativa cuando
+  hay menos de 2 turnos, menos de 10 s útiles o versiones de algoritmo mezcladas.
+  El umbral es una decisión operativa mientras no haya criterio pedagógico
+  acordado (ver Spec notes de la entrega).

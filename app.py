@@ -231,6 +231,9 @@ class Handler(BaseHTTPRequestHandler):
                         studio_store,
                         period=_progress_param("period", "periodo", "range"),
                         modality=_progress_param("modality", "modalidad"),
+                        task_type=_progress_param(
+                            "task_type", "taskType", "kind", "tipo", "tipo_tarea"
+                        ),
                         window=_progress_param("window", "ventana", "sessions"),
                         min_sample=_progress_param("min_sample", "min", "muestra"),
                         from_date=_progress_param("from", "desde"),
@@ -238,6 +241,30 @@ class Handler(BaseHTTPRequestHandler):
                     )
                 return self._json(200, {"ok": True, "progress": payload,
                                         "evolution": payload, **payload})
+            if path in ("/api/studio/fluency", "/api/studio/speech/fluency"):
+                query = parse_qs(urlparse(self.path).query)
+                def _fluency_param(*names):
+                    for name in names:
+                        values = query.get(name)
+                        if values and values[0] != "":
+                            return values[0]
+                    return None
+                with store.open_studio() as studio_store:
+                    payload = studio.progress_payload(
+                        studio_store,
+                        period=_fluency_param("period", "periodo", "range"),
+                        modality=_fluency_param("modality", "modalidad"),
+                        task_type=_fluency_param(
+                            "task_type", "taskType", "kind", "tipo", "tipo_tarea"
+                        ),
+                        window=_fluency_param("window", "ventana", "sessions"),
+                        min_sample=_fluency_param("min_sample", "min", "muestra"),
+                        from_date=_fluency_param("from", "desde"),
+                        to_date=_fluency_param("to", "hasta"),
+                    )
+                return self._json(200, {"ok": True, "fluency": payload["fluency"],
+                                        "progress": payload, "evolution": payload,
+                                        **payload})
             if path in ("/api/studio/cards/evidence", "/api/studio/card/evidence",
                         "/api/studio/recovery", "/api/studio/recoveries"):
                 query = parse_qs(urlparse(self.path).query)
