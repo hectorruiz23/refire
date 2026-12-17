@@ -218,7 +218,11 @@ No llaman al modelo: usan `REFIRE_AGENT_FIXTURE` sobre `tests/fixtures/agent-*.j
 y un vault temporal. `tests/test_api.py` arranca el servidor de verdad en un puerto libre.
 
 Sin el venv se saltan 31 tests de `test_talk`, porque necesitan el motor `voicekit`, que no se
-distribuye. Con el venv corre todo menos uno.
+distribuye. Con el venv creado desde `requirements.txt` corre todo menos uno:
+
+```bash
+.venv/bin/python -m unittest discover -s tests -v
+```
 
 ## Datos
 
