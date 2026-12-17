@@ -212,6 +212,7 @@ lib/text.py            comparación tolerante (contracciones, puntuación)
 lib/patterns.py        enum cerrado de patrones
 lib/srs.py             mazo, repetición espaciada, agregados por patrón
 lib/audio.py           multipart + faster-whisper opcional + pausas en WAV
+lib/speech.py          medición local del habla: voz, pausas y ritmo (docs/speech-metrics.md)
 lib/shadow.py          banco de frases, tomas y llamada al analizador (curvas)
 lib/shadow_ingest.py   segmentación, filtro de calidad/deduplicado y banco (puro, con tests)
 lib/shadow_youtube.py  descarga con yt-dlp + trabajo de ingesta en segundo plano

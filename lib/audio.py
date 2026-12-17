@@ -29,6 +29,7 @@ __all__ = [
     "voice_ready",
     "count_pauses_wav",
     "extract",
+    "normalize_wav",
 ]
 
 MODEL_SIZE = "small"
@@ -75,8 +76,17 @@ def _decode16k(path: Path):
         raise AudioInvalid("ffmpeg falló: %s" % str(exc)[:200]) from exc
     if proc.returncode != 0 or not out.exists() or out.stat().st_size <= 44:
         detail = proc.stderr.decode("utf-8", "replace")[:200]
+        try:
+            out.unlink()
+        except OSError:
+            pass
         raise AudioInvalid("el audio no se pudo decodificar: %s" % detail)
     return out, True
+
+
+def normalize_wav(path: Path):
+    """Normaliza a WAV mono 16 kHz. Devuelve (ruta_wav, es_temporal)."""
+    return _decode16k(Path(path))
 
 
 def _float32_samples(wav_path: Path):

@@ -134,7 +134,12 @@ function sessionTurnsState(s) {
     const model = metric.model ?? meta.model ?? null;
     const ms = metric.ms ?? meta.ms ?? null;
     const created = Number.isFinite(meta.created_at) ? meta.created_at : base;
-    return {author:index % 2 ? 'user' : 'assistant', content, model, ms, created_at:created};
+    const row = {author:index % 2 ? 'user' : 'assistant', content, model, ms, created_at:created};
+    // La medición solo viaja en turnos grabados del alumno (índices impares).
+    if (index % 2 && meta.speech && typeof meta.speech === 'object' && !Array.isArray(meta.speech)) {
+      row.speech = meta.speech;
+    }
+    return row;
   });
 }
 function toSessionState(s, status = 'open', extra = {}) {
@@ -257,7 +262,9 @@ function sessionToLocal(session) {
   for (const [index, turn] of (session.turns || []).entries()) {
     lines.push(turn.content);
     if (turn.model != null || turn.ms != null) metrics[index] = {model:turn.model ?? null, ms:turn.ms ?? null};
-    turnMeta.push({created_at:turn.created_at, model:turn.model ?? null, ms:turn.ms ?? null});
+    const meta = {created_at:turn.created_at, model:turn.model ?? null, ms:turn.ms ?? null};
+    if (turn.speech && typeof turn.speech === 'object' && !Array.isArray(turn.speech)) meta.speech = turn.speech;
+    turnMeta.push(meta);
   }
   return {
     id: session.id, session: session.id, title: session.title || '', kind: session.kind || '',
@@ -1128,7 +1135,8 @@ async function begin(scene) {
   }
   const now = Date.now();
   const s = {...scene, session:jobId(), lines:[scene.opener || ''], aids:0, clues:{}, draft:'',
-    metrics:{}, turnMeta:[{created_at:now, model:null, ms:null}], createdAt:now, updatedAt:now};
+    pendingSpeech:null, metrics:{}, turnMeta:[{created_at:now, model:null, ms:null}],
+    createdAt:now, updatedAt:now};
   s.id = s.session;
   try {
     await sendState({current:toSessionState(s, 'open')}, {onSuccess:() => {db.current = s;}});
@@ -1226,8 +1234,12 @@ async function send(s) {
   s.metrics[index] = {ms:reply.ms, model:reply.model};
   s.turnMeta ??= [];
   while (s.turnMeta.length < s.lines.length) s.turnMeta.push({});
+  const speech = s.pendingSpeech && typeof s.pendingSpeech === 'object' ? s.pendingSpeech : null;
   s.turnMeta[index-1] = {...(s.turnMeta[index-1]||{}), created_at:now};
+  if (speech) s.turnMeta[index-1].speech = speech;
+  else delete s.turnMeta[index-1].speech;
   s.turnMeta[index] = {...(s.turnMeta[index]||{}), created_at:now, model:reply.model, ms:reply.ms};
+  s.pendingSpeech = null;
   s.draft = '';
   s.updatedAt = now;
   try {
@@ -1505,8 +1517,13 @@ async function mic(s) {
     recorder.ondataavailable = e=>chunks.push(e.data);
     recorder.onstop = ()=>run(async()=>{
       render();
-      const {text} = await request('listen',new Blob(chunks,{type:chunks[0]?.type || 'audio/webm'}));
+      const result = await request('listen',new Blob(chunks,{type:chunks[0]?.type || 'audio/webm'}));
+      const text = result.text || '';
+      const emptyDraft = !String(s.draft || '').trim();
       s.draft = [s.draft,text].filter(Boolean).join(' ');
+      // Solo se asocia la medición si la grabación es el turno entero; no se mezcla
+      // con texto escrito antes. La transcripción aceptada se fija al enviar.
+      if (emptyDraft) s.pendingSpeech = result.speech || null;
       s.updatedAt = Date.now();
       await sendState({current:toSessionState(s, 'open')}, {onSuccess:() => render()});
       render();
@@ -1546,6 +1563,8 @@ async function act(action,id) {
     case 'undo': {
       const oldLength = s.lines.length;
       s.draft=s.lines.splice(-2)[0];
+      if (s.turnMeta && s.turnMeta.length > oldLength-2) s.turnMeta.splice(oldLength-2);
+      s.pendingSpeech = null;
       if (s.clues) { delete s.clues[String(oldLength-1)]; delete s.clues[String(oldLength-2)]; }
       s.updatedAt=Date.now();
       cancelDraftSave();

@@ -242,3 +242,25 @@ que procesar dos veces el mismo turno no duplique nada.
   `delete` borra y devuelve el resumen y la cronología actualizados. Errores:
   `422 invalid_evidence`, `404 evidence_not_found`, `409 version_conflict`.
   `POST /api/studio/delete` acepta también `entity: "evidence"`.
+
+## Medición del habla (RF-34)
+
+La tabla `speech_measurements` guarda agregados acústicos y de ritmo por turno,
+sin audio bruto ni rutas de audio. Se añade a bases anteriores al abrirse sin
+cambiar `SCHEMA_VERSION` (como `job_meta`). El detalle de umbrales, unidades y
+códigos de calidad está en `docs/speech-metrics.md`.
+
+- Clave `(session_id, position)`: `position` es el id del turno dentro de la
+  sesión, el mismo que usan las revisiones. Solo se guardan filas de turnos
+  `user` con audio grabado; los turnos de Sam y los escritos no crean medición.
+- `GET /api/studio/state` añade `speech` a los turnos que tienen medición,
+  conservando el resto de campos del turno. Al guardar el estado, el texto
+  aceptado del turno recalcula palabras y tasas; si el turno trae `speech` se
+  sanea y se guarda, y si solo cambia el texto se conservan los silencios.
+- `StudioStore.save_speech_measurement(session_id, position, measurement,
+  content=None)`, `get_speech_measurement(session_id, position)` y
+  `list_speech_measurements(session_id=None)` exponen las filas para los hitos
+  siguientes.
+- `POST /api/coach/listen` devuelve `speech` junto a `text`; un fallo del
+  analizador no impide transcribir ni conversar. La medición reutiliza
+  `lib/audio.py` (`normalize_wav`) y borra sus temporales.
