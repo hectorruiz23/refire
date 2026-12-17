@@ -264,3 +264,49 @@ códigos de calidad está en `docs/speech-metrics.md`.
 - `POST /api/coach/listen` devuelve `speech` junto a `text`; un fallo del
   analizador no impide transcribir ni conversar. La medición reutiliza
   `lib/audio.py` (`normalize_wav`) y borra sus temporales.
+
+## Errores recurrentes por patrón (RF-25)
+
+La consulta no añade tablas ni estado propio: se recalcula en cada lectura a partir de
+las revisiones `done` y de las decisiones de sus observaciones. Descartar, aceptar o
+deshacer una observación cambia los recuentos sin recargar ni reprocesar nada.
+
+- **Patrón estable**: cada observación lleva `pattern`. Los alias conocidos se normalizan
+  al enum cerrado (`conditionals`, `articles`, `prepositions`, `collocations`,
+  `verb-form`, `word-choice`, `discourse`) y se agrupan en tres familias:
+  `grammar` (gramática), `lexical` (selección léxica) y `discourse` (recursos
+  discursivos). Un patrón desconocido o ausente se conserva en `other` con su propio
+  texto como clave (`unknown:<texto>` o `unspecified`), nunca se fusiona por semejanza
+  textual ni cae al valor de reserva `word-choice`.
+- **Errores y sugerencias**: solo `category = error` con cita válida y decisión `open`
+  o `accepted` suma a `errors`. Las alternativas (`category = optional`) se devuelven
+  aparte en `suggestions` con su propio recuento y no suman a los errores. Las
+  transcripciones dudosas, citas ambiguas o inválidas, ediciones pendientes, descartes
+  y fallos de reconocimiento quedan en `excluded`.
+- **Apariciones y sesiones**: cada grupo devuelve `occurrences` (número de apariciones),
+  `sessions` (sesiones distintas), `days` (días distintos), `examples`, `by_session`,
+  `evidence_ids` e `items`. Cada aparición conserva `evidence_id`/`observation_id` (el
+  id estable de RF-23), `review_id`, `session_id`, `turn`, `quote`, `better`, `why`,
+  `occurred_at` (ms) y `date`. Reiniciar o reintentar una revisión no duplica: se
+  deduplica por id de observación y por sesión/turno/cita/patrón/categoría.
+- **Ventanas equivalentes**: la muestra se ordena por fecha de sesión y se divide en dos
+  ventanas del mismo número de sesiones (`window`, por defecto 3 y como máximo la mitad
+  de las sesiones disponibles). Cada ventana indica `sessions`, `reviews`, `from`, `to`
+  y `sample_size`. `min_sample` (por defecto 2 sesiones por ventana) marca
+  `insufficient_evidence = true` y el mensaje «Falta evidencia…» cuando no hay
+  oportunidad suficiente de uso. Con muestra suficiente, cada grupo distingue
+  `recurring` (se repite), `fading` (ha dejado de aparecer), `new` (aparece ahora),
+  `absent` (sin apariciones recientes) y `insufficient_evidence`; además
+  `is_recurring` indica si aparece en dos o más sesiones.
+- **HTTP**: `GET /api/studio/recurring` (alias `/api/studio/patterns`,
+  `/api/studio/observations/recurring`) acepta `window`, `min_sample`, `family`,
+  `pattern` y `status`. Devuelve `errors`, `suggestions`, `families`, `by_family`,
+  `totals`, `excluded`, `comparison`, `sample_size`, `message` y los mismos datos bajo
+  `recurring`. Valores no válidos responden `400 invalid_query`. El mismo documento
+  aparece en la raíz de `GET /api/studio/state` y de `GET /api/studio/evidence` bajo
+  `recurring`, sin alterar el contrato exacto de `load_state()`.
+- **Interfaz**: Mi inglés muestra el resumen con filtros por familia (`#library?family=`)
+  y abre el patrón (`#library?pattern=…&kind=error|suggestion`) con citas agrupadas por
+  sesión y fechadas. Cada cita enlaza a `#progress?session=…&turn=…&back=…` para
+  resaltar el turno de origen; Progreso ofrece «Volver al mismo filtro» restaurando el
+  hash exacto del patrón y familia seleccionados.

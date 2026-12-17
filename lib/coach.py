@@ -5,7 +5,7 @@ import time
 import threading
 from functools import lru_cache
 
-from . import agent, config, go, talk
+from . import agent, config, go, patterns, talk
 from .go import Problem
 
 _audio_lock = threading.Lock()
@@ -98,10 +98,12 @@ Assess how well the learner met the goal. Give concrete feedback in Spanish, nev
 Return {"version":2,"strength":"one specific success","next":"one new oral challenge in English",
 "focus":"next learning goal in Spanish","items":[{"turn":<id of the user turn>,
 "quote":"exact contiguous quote from that turn","category":"error|optional|transcription",
+"pattern":"conditionals|articles|prepositions|collocations|verb-form|word-choice|discourse",
 "why":"short Spanish explanation","better":"natural English reformulation preserving intent",
 "phrase":"optional reusable English chunk from better","cue":"optional short new situation in English eliciting the chunk without naming it"}]}.
 Use "error" for a confirmed language mistake, "optional" for a style improvement that is not an error,
 and "transcription" for a possible ASR transcription doubt rather than a confirmed mistake.
+"pattern" is the stable language pattern of the observation; use one of the listed values when it fits.
 Choose at most two high value observations. An empty items array is fine."""
 
 
@@ -285,6 +287,7 @@ def _new_item(item, sent_turns, all_turns):
     if phrase is not None and phrase.casefold() not in better.casefold():
         phrase = None
         cue = None
+    pattern = _item_text(item, ("pattern",), limit=120)
     card = {
         "turn": turn["id"],
         "turn_id": turn["id"],
@@ -298,6 +301,8 @@ def _new_item(item, sent_turns, all_turns):
         "better": better,
         "alternative": better,
     }
+    if pattern is not None:
+        card["pattern"] = patterns.stable(pattern)
     if phrase is not None:
         card["phrase"] = phrase
     if cue is not None:
@@ -313,6 +318,9 @@ def _legacy_item(item, sent_turns):
     user_lines = [turn["content"] for turn in sent_turns if turn["author"] == "user"]
     if (any(card["said"] in line for line in user_lines)
             and card["phrase"].casefold() in card["better"].casefold()):
+        pattern = item.get("pattern")
+        if isinstance(pattern, str) and pattern.strip():
+            card["pattern"] = patterns.stable(pattern)
         return card
     return None
 

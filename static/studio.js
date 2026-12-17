@@ -7,7 +7,7 @@ const button = (label, action, id = '', primary = false) =>
 const tag = text => `<span class="tag">${esc(text)}</span>`;
 const storeKey = 'refire.studio.1';
 const markerKey = 'refire.studio.migration.1';
-let db = {notes:'', history:[], cards:[], audio:true, preview:false, current:null, pending:[], evidence:[]};
+let db = {notes:'', history:[], cards:[], audio:true, preview:false, current:null, pending:[], evidence:[], recurring:null};
 let versions = {sessions:{}, reviews:{}, jobs:{}, cards:{}, preferences:0};
 let serverState = null;
 let connection;
@@ -253,6 +253,7 @@ function applyServer(payload) {
     pending: (state.pending || []).map(pendingToLocal),
     cards: (state.cards || []).map(cardToLocal),
     evidence: Array.isArray(state.evidence) ? state.evidence : [],
+    recurring: payload.recurring && typeof payload.recurring === 'object' ? payload.recurring : null,
     unread: false
   };
   ensureModel();
@@ -1009,9 +1010,136 @@ function evidenceTimeline(card) {
   if (!records.length) return '<p class="sub">Sin evidencias todavía. Los usos y el nivel heredados se conservan sin inventar ejemplos.</p>';
   return `<ol class="evidence-timeline">${records.map(ev=>evidenceRow(card,ev)).join('')}</ol>`;
 }
+const recurringStatusLabels = {recurring:'Se repite', fading:'Ha dejado de aparecer', new:'Aparece ahora',
+  absent:'Sin apariciones recientes', insufficient_evidence:'Falta evidencia'};
+const recurringFamilyLabels = {grammar:'Gramática', lexical:'Selección léxica',
+  discourse:'Recursos discursivos', other:'Otros patrones'};
+const countWord = (n, one, many) => `${n} ${Number(n) === 1 ? one : many}`;
+function recurringHash(params = {}) {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== null && value !== undefined && value !== '' && value !== 'all') query.set(key, value);
+  }
+  const text = query.toString();
+  return '#library' + (text ? '?' + text : '');
+}
+function recurringParams() {
+  const params = hashParams();
+  return {
+    family: params.get('family') || 'all',
+    pattern: params.get('pattern') || '',
+    kind: params.get('kind') || 'error',
+    window: params.get('window') || ''
+  };
+}
+function recurringBackHash() {
+  const current = recurringParams();
+  return recurringHash({
+    family: current.family, pattern: current.pattern,
+    kind: current.pattern ? current.kind : '', window: current.window
+  });
+}
+function recurringTurnHref(occ, back) {
+  const query = new URLSearchParams();
+  if (occ.session_id) query.set('session', occ.session_id);
+  if (occ.turn !== null && occ.turn !== undefined) query.set('turn', String(occ.turn));
+  if (back) query.set('back', back);
+  return '#progress?' + query.toString();
+}
+function recurringGroupCard(group, kind, current) {
+  const detailHref = recurringHash({
+    family: current.family, pattern: group.key,
+    kind: kind === 'suggestion' ? 'suggestion' : 'error', window: current.window
+  });
+  const status = recurringStatusLabels[group.status] || group.status || '';
+  const examples = Array.isArray(group.examples) ? group.examples : [];
+  const first = examples[0];
+  return `<article class="card recurring-group" data-pattern="${esc(group.key)}" data-kind="${esc(kind)}">
+    <div class="recurring-head">
+      <div>${tag(kind === 'suggestion' ? 'Sugerencia de estilo' : 'Error')}
+        <span class="badge">${esc(recurringFamilyLabels[group.family] || group.family_label || group.family)}</span></div>
+      <span class="badge badge-${esc(group.status || '')}">${esc(status)}</span>
+    </div>
+    <h3>${esc(group.label || group.pattern || 'Sin patrón')}</h3>
+    <p><b>${countWord(group.occurrences, 'aparición', 'apariciones')}</b> en <b>${countWord(group.sessions, 'sesión', 'sesiones')}</b>${group.days ? ' · '+countWord(group.days, 'día', 'días') : ''}</p>
+    ${kind === 'suggestion' ? '<p class="sub">Mejora opcional: no cuenta como error ni suma al recuento de errores.</p>' : ''}
+    ${group.insufficient_evidence
+      ? `<p class="observation-warning" role="status">${esc(group.message || 'Falta evidencia para comparar ventanas.')}</p>`
+      : `<small>Ventanas: ${countWord(group.recent_occurrences, 'reciente', 'recientes')} (${countWord(group.recent_sessions, 'sesión', 'sesiones')}) · ${countWord(group.previous_occurrences, 'anterior', 'anteriores')} (${countWord(group.previous_sessions, 'sesión', 'sesiones')})</small>`}
+    ${first ? `<p class="recurring-example"><span class="context" lang="en">${esc(first.quote)}</span> → <strong lang="en">${esc(first.better)}</strong></p>` : ''}
+    <div class="actions"><a class="button" href="${esc(detailHref)}">Abrir patrón y citas</a></div>
+  </article>`;
+}
+function recurringDetail(group, kind, backHash) {
+  const current = recurringParams();
+  const blocks = Array.isArray(group.by_session) ? group.by_session : [];
+  const closeHref = recurringHash({family: current.family, window: current.window});
+  return `<section class="card recurring-detail" id="recurring-detail">
+    <div class="recurring-head">
+      <div>${tag(kind === 'suggestion' ? 'Sugerencia de estilo' : 'Error repetido')}
+        <span class="badge">${esc(recurringFamilyLabels[group.family] || group.family_label || group.family)}</span></div>
+      <a class="sub" href="${esc(closeHref)}">Cerrar detalle</a>
+    </div>
+    <h3>${esc(group.label || group.pattern || 'Sin patrón')}</h3>
+    <p><b>${countWord(group.occurrences, 'aparición', 'apariciones')}</b> en <b>${countWord(group.sessions, 'sesión', 'sesiones')}</b> · ${countWord(group.days, 'día', 'días')}</p>
+    ${group.insufficient_evidence ? `<p class="observation-warning" role="status">${esc(group.message || 'Falta evidencia para comparar ventanas.')}</p>` : ''}
+    ${blocks.map(block => `<div class="recurring-session">
+      <h4>${esc(when(block.occurred_at))} · ${esc(block.session_title || block.session_id || 'Sesión')}
+        <small>(${block.occurrences} ${block.occurrences === 1 ? 'cita' : 'citas'})</small></h4>
+      <ol class="recurring-citations">${(block.items || []).map(occ => `<li>
+        <small>${esc(when(occ.occurred_at))} · Turno ${Number.isInteger(Number(occ.turn)) ? Number(occ.turn) + 1 : '—'} · Evidencia ${esc(String(occ.evidence_id || '').slice(0, 8))}</small>
+        <p class="context" lang="en">${esc(occ.quote)}</p>
+        ${occ.better ? `<p lang="en"><strong>${esc(occ.better)}</strong></p>` : ''}
+        ${occ.why ? `<p class="sub">${esc(occ.why)}</p>` : ''}
+        <a class="turn-link" href="${esc(recurringTurnHref(occ, backHash))}">Ver turno de origen</a>
+      </li>`).join('')}</ol>
+    </div>`).join('') || '<p class="sub">Sin citas.</p>'}
+  </section>`;
+}
+function recurringSummary() {
+  const rec = db.recurring;
+  if (!rec || typeof rec !== 'object') return '';
+  const current = recurringParams();
+  const allErrors = Array.isArray(rec.errors) ? rec.errors : [];
+  const allSuggestions = Array.isArray(rec.suggestions) ? rec.suggestions : [];
+  const errors = allErrors.filter(group => current.family === 'all' || group.family === current.family);
+  const suggestions = allSuggestions.filter(group => current.family === 'all' || group.family === current.family);
+  const families = Array.isArray(rec.families) ? rec.families : [];
+  const backHash = recurringBackHash();
+  const pool = current.kind === 'suggestion' ? allSuggestions : allErrors;
+  const detailGroup = current.pattern
+    ? (pool.find(group => group.key === current.pattern)
+      || allErrors.find(group => group.key === current.pattern)) : null;
+  const detailKind = current.kind === 'suggestion' ? 'suggestion' : 'error';
+  const comparison = rec.comparison || {};
+  const sample = rec.sample_size || comparison.sample_size || {};
+  const excluded = rec.excluded || {};
+  const filterLinks = [`<a class="button${current.family === 'all' ? ' primary' : ''}" href="${esc(recurringHash({window: current.window}))}">Todas</a>`]
+    .concat(families.map(family => `<a class="button${current.family === family.key ? ' primary' : ''}" href="${esc(recurringHash({family: family.key, window: current.window}))}">${esc(family.label)} (${family.occurrences || 0})</a>`));
+  const excludedTotal = ['discarded', 'recognition_error', 'ambiguous', 'invalid', 'needs_review', 'transcription']
+    .reduce((total, key) => total + (Number(excluded[key]) || 0), 0);
+  return `<section class="recurring-summary" id="recurring-summary">
+    <h2>Dificultades recurrentes</h2>
+    <p class="sub">Recuento por patrón estable separado en gramática, selección léxica y recursos discursivos. Cada aparición enlaza con su evidencia y su turno de origen.</p>
+    <p class="recurring-sample"><small>Muestra: ${sample.recent ?? 0} sesiones recientes y ${sample.previous ?? 0} anteriores · mínimo ${sample.min ?? 0} por ventana · ventana equivalente de ${comparison.window_sessions ?? 0} sesiones.</small></p>
+    ${rec.insufficient_evidence
+      ? `<p class="observation-warning" role="status">${esc(rec.message || 'Falta evidencia: muestra insuficiente para comparar ventanas.')}</p>`
+      : `<p class="sub">${esc(rec.message || '')}</p>`}
+    <div class="actions recurring-filters" role="group" aria-label="Filtrar por familia">${filterLinks.join('')}</div>
+    ${detailGroup ? recurringDetail(detailGroup, detailKind, backHash) : ''}
+    ${errors.length ? errors.map(group => recurringGroupCard(group, 'error', current)).join('')
+      : '<p class="sub">Todavía no hay errores confirmados con citas válidas.</p>'}
+    ${excludedTotal ? `<p class="sub">Fuera de errores: ${excluded.discarded || 0} descartadas · ${excluded.recognition_error || 0} fallos de reconocimiento · ${excluded.ambiguous || 0} citas ambiguas · ${excluded.invalid || 0} citas inválidas · ${excluded.needs_review || 0} por revisar · ${excluded.transcription || 0} transcripciones dudosas.</p>` : ''}
+    <h2>Sugerencias de estilo</h2>
+    <p class="sub">Se mantienen aparte: no son errores confirmados y no suman al recuento de errores.</p>
+    ${suggestions.length ? suggestions.map(group => recurringGroupCard(group, 'suggestion', current)).join('')
+      : '<p class="sub">Sin sugerencias vigentes.</p>'}
+  </section>`;
+}
 function library() {
   return `<h1>Mi inglés</h1><p>${due().length} repasos pendientes · Recupera cada expresión antes de mirar la respuesta.</p>
     <p class="sub">Cada evidencia guarda fecha, sesión, turno, tipo de tarea, pista máxima y origen. El vencimiento y los datos heredados se muestran aparte.</p>
+    ${recurringSummary()}
     <div class="card"><input id="phrase" maxlength="150" aria-label="Expresión" placeholder="Expresión en inglés">
     <input id="cue" maxlength="500" aria-label="Pista" placeholder="Una situación o pista para recordarla">
     <input id="alternatives" maxlength="500" aria-label="Alternativas válidas" placeholder="Alternativas válidas separadas por coma (opcional)">
@@ -1033,6 +1161,8 @@ function progress() {
   const params = hashParams();
   const targetSession = params.get('session');
   const targetTurn = params.get('turn');
+  const back = params.get('back');
+  const backHref = typeof back === 'string' && /^#library(?:\?.*)?$/.test(back) ? back : '';
   turnTarget = targetSession ? {session:targetSession,
     turn:targetTurn !== null && targetTurn !== '' ? Number(targetTurn) : null} : null;
   const allObservations = db.history.flatMap(r => (r.items || []).map((c,i)=>observationView(r,c,i)));
@@ -1045,7 +1175,7 @@ function progress() {
   const graph = recent.map(r=>`<div class="trend"><small>${tag(r.kind || 'Práctica')}${when(r.time)}</small>
     <div><meter min="0" max="${Math.max(...recent.map(x=>x.turns))}" value="${r.turns}"></meter>
     <small>${r.turns} turnos · ${r.aids} ayudas</small></div></div>`).join('');
-  return `<h1>Progreso</h1><div class="grid">${stats.map(([n,t])=>`<div class="card"><span class="num">${n}</span>${t}</div>`).join('')}</div>
+  return `<h1>Progreso</h1>${backHref ? `<div class="actions recurring-back"><a class="button" href="${esc(backHref)}">Volver al mismo filtro</a></div>` : ''}<div class="grid">${stats.map(([n,t])=>`<div class="card"><span class="num">${n}</span>${t}</div>`).join('')}</div>
     ${active.length || allObservations.length ? `<p class="sub">Evidencias vigentes — errores: ${counts.error} · mejoras: ${counts.optional} · transcripciones: ${counts.transcription}. Las descartadas y los fallos de reconocimiento no cuentan para el perfil.</p>` : ''}
     ${graph ? '<details><summary>Últimas sesiones</summary>'+graph+'</details>' : ''}
     <div class="row"><h2>Revisiones de Sam</h2>${button('Evaluación oral','filter','Evaluación')}</div>
@@ -1207,6 +1337,9 @@ async function observe(id, action, extra={}) {
     body:JSON.stringify({id, action, ...extra})
   });
   if (!updateObservationInLocal(result)) await syncReviewState();
+  else {
+    try { await syncReviewState(); } catch { /* conserva la copia local */ }
+  }
   notice(action === 'correct' ? 'Corrección guardada.' :
     action === 'undo' ? 'Observación restaurada.' : 'Decisión guardada.');
   render();
@@ -1322,6 +1455,7 @@ function applyReviewSlice(payload) {
     preferences: freshVersions.preferences ?? versions.preferences
   };
   db.history = (state.history || []).map(reviewToLocal);
+  if (payload.recurring && typeof payload.recurring === 'object') db.recurring = payload.recurring;
   const previous = new Map(db.pending.map(job => [job.id, job]));
   db.pending = (state.pending || []).map(review => {
     const local = pendingToLocal(review);

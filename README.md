@@ -26,7 +26,12 @@ muestra las conversaciones y revisiones, sin asignar niveles oficiales. En cada 
 puedes ver la cita en contexto —tipo, frase original, turno anterior y propuesta—,
 corregir una transcripción, aceptar, descartar o deshacer una sugerencia y marcar un
 fallo del reconocimiento. Solo las observaciones válidas y vigentes cuentan para el
-perfil; guardar una expresión en Mi inglés sigue siendo un botón explícito.
+perfil; guardar una expresión en Mi inglés sigue siendo un botón explícito. Mi inglés
+resume las dificultades recurrentes por patrón estable, separa gramática, selección
+léxica y recursos discursivos, compara ventanas equivalentes de sesiones indicando la
+muestra y avisa cuando falta evidencia. Desde cada patrón se abren citas fechadas que
+llevan al turno de origen y permiten volver al mismo filtro; las sugerencias de estilo
+y las citas dudosas no se suman a los errores.
 
 El estudio guarda tus conversaciones, revisiones, expresiones y preferencias en SQLite
 (`REFIRE_DATA/studio.sqlite3`), dentro del equipo. Al abrir la app por primera vez en un

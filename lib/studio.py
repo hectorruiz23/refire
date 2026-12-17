@@ -11,7 +11,7 @@ import json
 import time
 from collections import OrderedDict
 
-from . import evidence, observations, store
+from . import evidence, observations, recurrence, store
 
 MAX_TEXT = 4000
 MAX_LONG_TEXT = 10000
@@ -95,6 +95,11 @@ class InvalidEvidence(StudioError):
 class EvidenceNotFound(StudioError):
     code = "evidence_not_found"
     status = 404
+
+
+class InvalidQuery(StudioError):
+    code = "invalid_query"
+    status = 400
 
 
 def _now_ms() -> int:
@@ -194,7 +199,7 @@ def _items(value, label, *, exc=InvalidImport):
         item = _obj(raw, "%s[%d]" % (label, index), exc)
         for key in ("quote", "said", "better", "why", "phrase", "cue",
                     "explanation", "alternative", "category", "type", "kind",
-                    "original", "corrected"):
+                    "original", "corrected", "pattern"):
             if key in item and item[key] is not None and not isinstance(item[key], str):
                 raise exc("%s[%d].%s debe ser texto." % (label, index, key))
             if isinstance(item.get(key), str) and len(item[key]) > MAX_TEXT:
@@ -1110,6 +1115,12 @@ def state_payload(store_obj) -> dict:
             card["evidence_summary"] = summary
         state["evidence"] = all_evidence
         state["evidence_summary"] = evidence.summarize(all_evidence)
+    # La consulta de patrones se recalcula aquí para que cualquier lectura del
+    # estado (y cada descarte) devuelva los recuentos vigentes. Vive fuera de
+    # ``state`` para no cambiar el contrato exacto de `load_state()`.
+    recurring = recurrence.build(
+        store_obj.list_reviews(status="done"), store_obj.list_sessions()
+    )
     versions = {
         "sessions": {row["id"]: row["version"] for row in store_obj.list_sessions()},
         "reviews": {row["id"]: row["version"] for row in store_obj.list_reviews()},
@@ -1118,7 +1129,7 @@ def state_payload(store_obj) -> dict:
         "evidence": {row["id"]: row["version"] for row in store_obj.list_evidence()},
         "preferences": store_obj.preferences_version(),
     }
-    return {"state": state, "versions": versions}
+    return {"state": state, "versions": versions, "recurring": recurring}
 
 
 def _incoming_sessions(state):
@@ -1780,7 +1791,40 @@ def evidence_payload(store_obj) -> dict:
     doc["recoveries"] = state.get("evidence", [])
     doc["evidence"] = state.get("evidence", [])
     doc["recovery_profile"] = state.get("evidence_summary", {})
+    doc["recurring"] = payload.get("recurring", {})
     return doc
+
+
+def recurrence_payload(store_obj, *, window=None, min_sample=None, family=None,
+                       pattern=None, status=None) -> dict:
+    """Consulta de errores recurrentes por patrón estable (RF-25)."""
+    def _positive(value, label):
+        if value is None or value == "":
+            return None
+        if isinstance(value, bool):
+            raise InvalidQuery("%s debe ser un entero positivo." % label)
+        try:
+            number = int(str(value).strip())
+        except (TypeError, ValueError) as exc:
+            raise InvalidQuery("%s debe ser un entero positivo." % label) from exc
+        if number < 1 or number > MAX_RECORDS:
+            raise InvalidQuery("%s debe estar entre 1 y %d." % (label, MAX_RECORDS))
+        return number
+
+    window_value = _positive(window, "window")
+    min_value = _positive(min_sample, "min_sample")
+    try:
+        return recurrence.build(
+            store_obj.list_reviews(status="done"),
+            store_obj.list_sessions(),
+            window=window_value or recurrence.DEFAULT_WINDOW,
+            min_sample=min_value or recurrence.DEFAULT_MIN_SAMPLE,
+            family=family,
+            pattern=pattern,
+            status=status,
+        )
+    except ValueError as exc:
+        raise InvalidQuery(str(exc)) from exc
 
 
 def card_evidence_payload(store_obj, card_id=None) -> dict:
