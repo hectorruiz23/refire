@@ -123,3 +123,22 @@ meter::-webkit-meter-optimum-value{background:var(--accent)}
 .progress-evidence-detail{border-color:var(--accent);background:#fdfcff;margin:16px 0}
 .progress-back{margin:0 0 12px}
 .progress-global-qualitative{margin:16px 0}
+
+.planner-card{border-color:var(--accent);background:#fdfcff;margin:18px 0}
+.planner-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:6px}
+.planner-head .tag{margin-bottom:0}
+.planner-card h2{margin-top:4px}
+.planner-reason{margin:6px 0}
+.planner-time{border-top:1px dashed var(--edge);margin-top:14px;padding-top:8px}
+.planner-time .actions{margin-top:8px}
+.planner-times .button{padding:7px 13px;font-size:14px}
+.planner-evidence{border-top:1px dashed var(--edge);margin-top:14px;padding-top:10px}
+.planner-evidence h3,.planner-alternatives h3{margin:8px 0 6px;font-size:16px}
+.planner-refs{list-style:none;padding:0;margin:6px 0;display:grid;gap:6px}
+.planner-refs li{border-left:3px solid var(--lilac);padding-left:10px}
+.planner-alternatives{border-top:1px dashed var(--edge);margin-top:14px;padding-top:10px}
+.planner-alternatives ul{list-style:none;padding:0;margin:6px 0;display:grid;gap:8px}
+.planner-alternatives li{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;border-bottom:1px solid var(--edge);padding-bottom:8px}
+.planner-alternatives button{padding:6px 12px;font-size:13px}
+.planner-written{margin:10px 0}
+.planner-free{margin:8px 0}

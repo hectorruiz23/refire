@@ -21,7 +21,14 @@ Mi inglés guarda una cronología editable de evidencias de cada expresión: rec
 declarado, uso asistido, recuperación solicitada y uso espontáneo observado, con fecha,
 sesión, turno, tipo de tarea, pista máxima y origen. Solo cuentan palabras completas y
 tus turnos; una repetición del interlocutor queda por confirmar. Los usos y el nivel
-antiguos se conservan como datos heredados y el vencimiento se muestra aparte. Progreso
+antiguos se conservan como datos heredados y el vencimiento se muestra aparte. Hoy
+propone la siguiente práctica de forma determinista —sin llamar al modelo para
+ordenar prioridades— a partir de la fecha, el historial, las evidencias
+vigentes, las tarjetas vencidas, la disponibilidad de audio y el tiempo elegido:
+conserva la opción de reanudar, prioriza repasos vencidos, después patrones
+repetidos y finalmente variedad. Cada propuesta explica el motivo, su duración
+estimada y las evidencias que la justifican; sin audio ofrece práctica escrita y,
+si el tiempo no permite ninguna actividad, deja elegir libremente. Progreso
 explica qué ha cambiado con ejemplos y límites en repertorio, precisión, interacción,
 coherencia y fluidez: separa el conteo observado de la lectura cualitativa, compara
 ventanas equivalentes de la misma modalidad, indica el denominador de cada tasa y excluye
@@ -222,6 +229,8 @@ lib/yamlmini.py        parser YAML mínimo (solo stdlib)
 lib/text.py            comparación tolerante (contracciones, puntuación)
 lib/patterns.py        enum cerrado de patrones
 lib/srs.py             mazo, repetición espaciada, agregados por patrón
+lib/planner.py         planificador determinista de la siguiente práctica (RF-27)
+lib/planner_policy.py  política de prioridad, duraciones y desempates de RF-27
 lib/audio.py           multipart + faster-whisper opcional + pausas en WAV
 lib/speech.py          medición local del habla: voz, pausas y ritmo (docs/speech-metrics.md)
 lib/shadow.py          banco de frases, tomas y llamada al analizador (curvas)

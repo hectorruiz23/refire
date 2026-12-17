@@ -11,7 +11,7 @@ import json
 import time
 from collections import OrderedDict
 
-from . import evidence, observations, progress, recurrence, store
+from . import evidence, observations, planner, progress, recurrence, store
 
 MAX_TEXT = 4000
 MAX_LONG_TEXT = 10000
@@ -1135,8 +1135,21 @@ def state_payload(store_obj) -> dict:
         "evidence": {row["id"]: row["version"] for row in store_obj.list_evidence()},
         "preferences": store_obj.preferences_version(),
     }
+    preferences = state.get("preferences") or {}
+    audio_default = (
+        preferences.get("audio")
+        if isinstance(preferences.get("audio"), bool) else True
+    )
+    next_practice = planner.build(
+        history=store_obj.list_reviews(status="done"),
+        sessions=store_obj.list_sessions(),
+        evidence=store_obj.list_evidence(),
+        cards=store_obj.list_cards(),
+        audio_available=audio_default,
+    )
     return {"state": state, "versions": versions, "recurring": recurring,
-            "progress": evolution, "evolution": evolution}
+            "progress": evolution, "evolution": evolution,
+            "planner": next_practice, "next": next_practice}
 
 
 def _incoming_sessions(state):
@@ -1801,7 +1814,39 @@ def evidence_payload(store_obj) -> dict:
     doc["recurring"] = payload.get("recurring", {})
     doc["progress"] = payload.get("progress", {})
     doc["evolution"] = payload.get("progress", {})
+    doc["planner"] = payload.get("planner", {})
+    doc["next"] = payload.get("planner", {})
     return doc
+
+
+def next_payload(store_obj, *, minutes=None, audio=None, now=None) -> dict:
+    """Propuesta determinista de la siguiente práctica (RF-27)."""
+    try:
+        preferences = store_obj.load_preferences()
+        default_audio = (
+            preferences.get("audio")
+            if isinstance(preferences.get("audio"), bool) else True
+        )
+        audio_flag = (
+            planner._normalize_audio(audio, default_audio)
+            if audio is not None else default_audio
+        )
+        sessions = store_obj.list_sessions()
+        current = next(
+            (row for row in sessions if row.get("status") == "open"), None
+        )
+        return planner.build(
+            now=now,
+            history=store_obj.list_reviews(status="done"),
+            sessions=sessions,
+            current=current,
+            evidence=store_obj.list_evidence(),
+            cards=store_obj.list_cards(),
+            audio_available=audio_flag,
+            minutes=minutes,
+        )
+    except ValueError as exc:
+        raise InvalidQuery(str(exc)) from exc
 
 
 def recurrence_payload(store_obj, *, window=None, min_sample=None, family=None,
