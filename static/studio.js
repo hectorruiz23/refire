@@ -894,16 +894,25 @@ function practice() {
 function chat() {
   const s = db.current;
   if (!s) return home();
+  const pendingSpeech = s.pendingSpeech && typeof s.pendingSpeech === 'object' ? s.pendingSpeech : null;
+  const pendingSpeechLine = pendingSpeech
+    ? `<small class="turn-speech pending-speech">Audio de esta respuesta: ${esc(speechSummaryText(pendingSpeech))}</small>` : '';
   return `<div class="narrow">${tag(s.kind + '  /  ' + Math.floor(s.lines.length/2) + ' turnos')}
     <a class="sub" href="#settings">${esc(modelLabel(db.model))} · Cambiar modelo</a>
     <h2>${esc(s.title)}</h2><p>${esc(s.goal)}</p>
-    <div class="dialogue" id="log" aria-live="polite">${s.lines.map((l,i)=>
-      `<div class="bubble ${i%2?'mine':''}"><small>${i%2?'Tú':s.tutor?'Sam':'Interlocutor'}</small><p lang="en">${esc(l)}</p>
+    <div class="dialogue" id="log" aria-live="polite">${s.lines.map((l,i)=>{
+      const speech = s.turnMeta?.[i]?.speech;
+      const speechLine = i%2 && speech && typeof speech === 'object'
+        ? `<small class="turn-speech">${esc(speechSummaryText(speech))}</small>` : '';
+      return `<div class="bubble ${i%2?'mine':''}"><small>${i%2?'Tú':s.tutor?'Sam':'Interlocutor'}</small><p lang="en">${esc(l)}</p>
+      ${speechLine}
       ${i%2?'':button('Escuchar','listen',i)}
-      ${s.metrics?.[i] ? '<small> '+esc(modelLabel(s.metrics[i].model))+' · '+(s.metrics[i].ms/1000).toFixed(2)+' s de modelo</small>' : ''}</div>`).join('')}</div>
+      ${s.metrics?.[i] ? '<small> '+esc(modelLabel(s.metrics[i].model))+' · '+(s.metrics[i].ms/1000).toFixed(2)+' s de modelo</small>' : ''}</div>`;
+    }).join('')}</div>
     <div class="card"><textarea id="draft" maxlength="3900" aria-label="Tu intervención" placeholder="Habla o escribe en inglés…">${esc(s.draft)}</textarea>
     <div class="actions">${button('● Grabar','mic','',true)}${button('Enviar','send')}${button('Silenciar','stop')}</div>
     <small>${db.preview?'Revisa la transcripción antes de enviar.':'Pulsa de nuevo para enviar la grabación.'} · Enter para enviar</small>
+    ${pendingSpeechLine}
     <details><summary>Me he quedado en blanco</summary>
     <p>${esc(s.hint)}</p><input id="question" maxlength="500" placeholder="¿Cómo digo «aplazar»?" aria-label="Pregunta a Sam">
     ${button('Pedir ayuda a Sam','help')}<p id="clue"></p></details></div>
@@ -1293,12 +1302,14 @@ function progressFilters() {
   return {
     period: params.get('period') || 'all',
     modality: params.get('modality') || 'all',
+    task_type: params.get('task_type') || 'all',
     window: params.get('window') || '',
     min_sample: params.get('min_sample') || ''
   };
 }
 function progressFilterKey(filters = progressFilters()) {
-  return [filters.period || 'all', filters.modality || 'all', filters.window || '', filters.min_sample || ''].join('|');
+  return [filters.period || 'all', filters.modality || 'all', filters.task_type || 'all',
+    filters.window || '', filters.min_sample || ''].join('|');
 }
 function progressFilterHash(overrides = {}) {
   const current = progressFilters();
@@ -1306,6 +1317,7 @@ function progressFilterHash(overrides = {}) {
   const query = new URLSearchParams();
   if (merged.period && merged.period !== 'all') query.set('period', merged.period);
   if (merged.modality && merged.modality !== 'all') query.set('modality', merged.modality);
+  if (merged.task_type && merged.task_type !== 'all') query.set('task_type', merged.task_type);
   if (merged.window) query.set('window', merged.window);
   if (merged.min_sample) query.set('min_sample', merged.min_sample);
   const text = query.toString();
@@ -1316,6 +1328,7 @@ function progressQueryString() {
   const query = new URLSearchParams();
   if (filters.period && filters.period !== 'all') query.set('period', filters.period);
   if (filters.modality && filters.modality !== 'all') query.set('modality', filters.modality);
+  if (filters.task_type && filters.task_type !== 'all') query.set('task_type', filters.task_type);
   if (filters.window) query.set('window', filters.window);
   if (filters.min_sample) query.set('min_sample', filters.min_sample);
   return query.toString();
@@ -1325,6 +1338,7 @@ function progressExampleHref(example, dimension) {
   const query = new URLSearchParams();
   if (filters.period && filters.period !== 'all') query.set('period', filters.period);
   if (filters.modality && filters.modality !== 'all') query.set('modality', filters.modality);
+  if (filters.task_type && filters.task_type !== 'all') query.set('task_type', filters.task_type);
   if (filters.window) query.set('window', filters.window);
   if (filters.min_sample) query.set('min_sample', filters.min_sample);
   const sid = example.session_id ?? example.session;
@@ -1339,13 +1353,46 @@ function progressExampleHref(example, dimension) {
 function formatRate(value) {
   return Number.isFinite(Number(value)) ? Number(value).toFixed(2).replace(/\.00$/, '') : '—';
 }
+const speechQualityLabels = {
+  silence: 'audio sin señal', truncated: 'audio truncado', empty_text: 'texto vacío',
+  zero_duration: 'duración cero', insufficient: 'muestra demasiado corta',
+  unreadable: 'audio no legible'
+};
+function speechQualityLabel(value) {
+  return speechQualityLabels[value] || value || 'calidad insuficiente';
+}
+function speechSummaryText(speech) {
+  if (!speech || typeof speech !== 'object') return '';
+  const valid = speech.valid === true || speech.valid === 1;
+  if (!valid || (speech.quality && speech.quality !== 'ok')) {
+    return 'Audio sin muestra válida: ' + speechQualityLabel(speech.quality);
+  }
+  const bits = [];
+  if (Number.isFinite(Number(speech.word_count))) bits.push(Number(speech.word_count) + ' palabras');
+  if (Number.isFinite(Number(speech.useful_duration_s))) {
+    bits.push(formatRate(speech.useful_duration_s) + ' s útiles');
+  }
+  bits.push(formatRate(speech.words_per_minute) + ' palabras/min');
+  bits.push('articulación ' + formatRate(speech.articulation_rate) + ' palabras/min');
+  bits.push(Number(speech.pause_count || 0) + ' pausa(s)');
+  if (Number.isFinite(Number(speech.pause_duration_s))) {
+    bits.push(formatRate(speech.pause_duration_s) + ' s de pausa');
+  }
+  return bits.join(' · ');
+}
 function progressExampleLabel(example) {
   const bits = [];
   if (example.date) bits.push(example.date);
   if (example.session_title) bits.push(example.session_title);
   if (Number.isInteger(Number(example.turn))) bits.push('Turno ' + (Number(example.turn) + 1));
-  if (example.kind) bits.push(evidenceKindLabel(example.kind));
+  if (example.task_type && example.task_type !== example.kind) bits.push(example.task_type);
+  if (example.kind && example.source !== 'speech_measurement') bits.push(evidenceKindLabel(example.kind));
   if (example.marker) bits.push('Marcador: ' + example.marker);
+  if (example.source === 'speech_measurement') {
+    bits.push(formatRate(example.useful_duration_s) + ' s útiles');
+    bits.push(formatRate(example.words_per_minute) + ' palabras/min');
+    bits.push(Number(example.pause_count || 0) + ' pausa(s)');
+  }
   return bits.join(' · ');
 }
 function progressExamplesHTML(dimension) {
@@ -1357,14 +1404,43 @@ function progressExamplesHTML(dimension) {
     const better = example.better || '';
     const why = example.why || '';
     const phrase = example.phrase && example.phrase !== quote ? example.phrase : '';
+    const speechLine = example.source === 'speech_measurement'
+      ? '<small class="progress-example-speech">' + esc(speechSummaryText(example)) + '</small>' : '';
     return '<li data-evidence="' + esc(example.evidence_id || example.id || '') + '">' +
       (label ? '<small>' + esc(label) + '</small>' : '') +
+      speechLine +
       (phrase ? '<p><b>' + esc(phrase) + '</b></p>' : '') +
       (quote ? '<p class="context" lang="en">' + esc(quote) + '</p>' : '') +
       (better ? '<p lang="en"><strong>' + esc(better) + '</strong></p>' : '') +
       (why ? '<p class="sub">' + esc(why) + '</p>' : '') +
       '<a class="turn-link" href="' + esc(progressExampleHref(example, dimension.key)) + '">Abrir evidencia</a></li>';
   }).join('') + '</ul>';
+}
+function progressFluencyGroups(dimension) {
+  const taskRows = Array.isArray(dimension.task_type_comparisons)
+    ? dimension.task_type_comparisons
+    : Object.values(dimension.by_task_type || {});
+  const modalityRows = Array.isArray(dimension.modality_comparisons)
+    ? dimension.modality_comparisons
+    : Object.values(dimension.by_modality || {});
+  if (!taskRows.length && !modalityRows.length) return '';
+  const rowLine = (row, task) => {
+    const sample = row.fluency_sample_size || row.sample_size || {};
+    const dates = row.from ? (row.from + (row.to && row.to !== row.from ? '–' + row.to : '')) : 'sin fecha';
+    const label = task ? (row.task_type || row.label) : (row.label || row.modality);
+    return '<li><b>' + esc(label || '—') + '</b> · ' +
+      esc(formatRate(row.words_per_minute)) + ' palabras/min · ' +
+      esc(String(row.pause_count ?? 0)) + ' pausa(s) (' + esc(formatRate(row.pause_duration_s ?? 0)) + ' s) · ' +
+      esc(String(sample.turns ?? row.acoustic_sample_count ?? 0)) + ' turno(s) en ' +
+      esc(String(sample.sessions ?? row.sessions ?? 0)) + ' sesión(es) · ' +
+      esc(dates) + '</li>';
+  };
+  return '<div class="progress-fluency-groups"><h4>Comparación por tipo de tarea y modalidad</h4>' +
+    (taskRows.length ? '<p><small><b>Por tipo de tarea</b></small></p><ul>' +
+      taskRows.map(row => rowLine(row, true)).join('') + '</ul>' : '') +
+    (modalityRows.length ? '<p><small><b>Por modalidad</b></small></p><ul>' +
+      modalityRows.map(row => rowLine(row, false)).join('') + '</ul>' : '') +
+    '</div>';
 }
 function progressDimensionCard(dimension) {
   const key = dimension.key || '';
@@ -1390,13 +1466,57 @@ function progressDimensionCard(dimension) {
       esc(formatRate(dimension.rate)) + ' ' + esc(dimension.rate_label || '') + '</p>';
   }
   if (key === 'fluency' && !noAudio) {
-    lines += '<p><small><b>Palabras/min:</b> ' + esc(formatRate(dimension.words_per_minute)) +
-      ' · <b>Articulación:</b> ' + esc(formatRate(dimension.articulation_rate)) +
-      ' (denominador: ' + esc(String(dimension.articulation_denominator_s ?? 0)) + ' s de habla)' +
-      ' · <b>Pausas:</b> ' + esc(String(dimension.pause_count ?? 0)) + ' (' +
-      esc(String(dimension.pause_duration_s ?? 0)) + ' s) · <b>Muestras acústicas:</b> ' +
-      esc(String(dimension.acoustic_sample_count ?? 0)) + ' en ' +
-      esc(String(dimension.sessions ?? 0)) + ' sesión(es).</small></p>';
+    const speed = dimension.speed || {};
+    const continuity = dimension.continuity || {};
+    const sample = dimension.fluency_sample_size || dimension.measurement_sample_size || {};
+    const dates = dimension.from ? (dimension.from + (dimension.to && dimension.to !== dimension.from ? '–' + dimension.to : '')) : '—';
+    const units = dimension.units || {};
+    lines += '<div class="progress-fluency-split">' +
+      '<p class="progress-speed"><b>Velocidad</b> (palabras/minuto): <b>Palabras/min:</b> ' +
+        esc(formatRate(dimension.words_per_minute)) + ' <small>(denominador: ' +
+        esc(formatRate(dimension.denominators_s?.words_per_minute ?? 0)) + ' s útiles)</small> · ' +
+        '<b>Articulación:</b> ' + esc(formatRate(dimension.articulation_rate)) +
+        ' <small>(denominador: ' + esc(String(dimension.articulation_denominator_s ?? 0)) +
+        ' s de habla)</small>. <small>' + esc(speed.note || 'Una velocidad alta no equivale a C1.') + '</small></p>' +
+      '<p class="progress-continuity"><b>Continuidad</b> (segundos): <b>Pausas:</b> ' +
+        esc(String(dimension.pause_count ?? 0)) + ' (' + esc(formatRate(dimension.pause_duration_s ?? 0)) + ' s) · ' +
+        '<b>Segmentos:</b> ' + esc(String(dimension.segment_count ?? 0)) + ' · ' +
+        '<b>Duración media de segmento:</b> ' + esc(formatRate(dimension.mean_segment_duration_s)) + ' s · ' +
+        '<b>Proporción de habla:</b> ' + esc(formatRate(dimension.speech_ratio)) + '. <small>' +
+        esc(continuity.note || 'Una pausa no demuestra un bloqueo.') + '</small></p>' +
+      '<p class="progress-fluency-meta"><small><b>Unidades:</b> ' +
+        esc(units.rate_label || 'palabras/minuto') + ' y ' + esc(units.duration_label || 'segundos') +
+        ' · <b>Fecha:</b> ' + esc(dates) +
+        ' · <b>Duración:</b> ' + esc(formatRate(dimension.useful_duration_s ?? 0)) + ' s útiles / ' +
+        esc(formatRate(dimension.speech_duration_s ?? 0)) + ' s de habla' +
+        ' · <b>Tamaño de muestra:</b> ' + esc(String(sample.turns ?? dimension.acoustic_sample_count ?? 0)) +
+        ' turno(s) en ' + esc(String(sample.sessions ?? dimension.sessions ?? 0)) + ' sesión(es), ' +
+        esc(String(sample.words ?? dimension.word_count ?? 0)) + ' palabras.</small></p>' +
+      '</div>';
+    const uncertainty = dimension.uncertainty || {};
+    if (uncertainty.note) {
+      lines += '<p class="progress-uncertainty"><small><b>Incertidumbre:</b> ' +
+        esc(uncertainty.note) + (Array.isArray(uncertainty.reasons) && uncertainty.reasons.length
+          ? ' (' + esc(uncertainty.reasons.join(', ')) + ')' : '') + '</small></p>';
+    }
+    lines += progressFluencyGroups(dimension);
+  }
+  if (key === 'fluency') {
+    const missing = dimension.missing_acoustic || {};
+    if (missing.count) {
+      lines += '<p class="observation-warning progress-missing-acoustic" role="status">' +
+        esc(missing.message || 'Faltan datos acústicos para comparar.') + '</p>';
+    }
+    const excluded = dimension.excluded || {};
+    const excludedBits = [];
+    if (excluded.written_turns) excludedBits.push(excluded.written_turns + ' escrito(s)');
+    if (excluded.invalid_speech_turns) excludedBits.push(excluded.invalid_speech_turns + ' con audio insuficiente');
+    if (excluded.interlocutor_turns) excludedBits.push(excluded.interlocutor_turns + ' del interlocutor');
+    if (excluded.discarded_turns) excludedBits.push(excluded.discarded_turns + ' deshecho(s)');
+    if (excludedBits.length) {
+      lines += '<p class="progress-fluency-excluded"><small><b>Fuera de la muestra acústica:</b> ' +
+        esc(excludedBits.join(' · ')) + '.</small></p>';
+    }
   }
   if (key === 'interaction') {
     lines += '<p><small>Palabras del alumno: ' + esc(String(dimension.learner_words ?? 0)) +
@@ -1431,6 +1551,7 @@ function progressDimensionCard(dimension) {
     ? ' · Modalidades en la muestra: ' + dimension.modalities_present.join(', ') : '';
   const meta = '<small class="progress-meta">Periodo: ' + esc(period.label || '') +
     ' · Modalidad: ' + esc(dimension.modality_label || '') +
+    ' · Tipo de tarea: ' + esc(dimension.task_type_label || 'Todas') +
     ' · Sesiones: ' + esc(String(dimension.sessions ?? 0)) +
     ' · Revisiones: ' + esc(String(dimension.reviews ?? 0)) + esc(modalities) + '</small>';
   const libraryLink = key === 'repertoire'
@@ -1509,15 +1630,33 @@ function progressEvidenceDetail(doc) {
   const better = item.better || '';
   const why = item.why || '';
   const phrase = item.phrase || item.expression || '';
+  const isSpeech = item.source === 'speech_measurement';
+  const speechDetail = isSpeech ? (
+    '<div class="progress-evidence-speech">' +
+    '<p><small><b>Audio (medición local)</b> · ' + esc(speechSummaryText(item)) + '</small></p>' +
+    '<p><small><b>Fecha:</b> ' + esc(item.date || '—') +
+      ' · <b>Tipo de tarea:</b> ' + esc(item.task_type || item.kind || '—') +
+      ' · <b>Modalidad:</b> ' + esc(item.modality || '—') +
+      ' · <b>Turno:</b> ' + esc(Number.isInteger(Number(item.turn)) ? String(Number(item.turn) + 1) : '—') +
+      ' · <b>Calidad:</b> ' + esc(speechQualityLabel(item.quality)) +
+      ' · <b>Versión:</b> ' + esc(String(item.algorithm_version ?? '—')) + '</small></p>' +
+    '<p><small><b>Texto aceptado (numerador):</b> ' + esc(String(item.word_count ?? 0)) +
+      ' palabras · <b>Denominador útil:</b> ' + esc(formatRate(item.useful_duration_s ?? 0)) +
+      ' s · <b>Denominador de habla:</b> ' + esc(formatRate(item.speech_duration_s ?? 0)) + ' s</small></p>' +
+    '<p><small>El texto actualiza el numerador; los silencios y duraciones vienen del audio. ' +
+      'Una pausa no demuestra un bloqueo y la velocidad no es una calificación de C1.</small></p>' +
+    '</div>'
+  ) : '';
   return '<section class="card progress-evidence-detail" id="progress-evidence-detail">' + header +
     '<h3>Evidencia</h3>' +
     (label ? '<small>' + esc(label) + '</small>' : '') +
+    speechDetail +
     (phrase ? '<p><small>Expresión</small></p><p lang="en"><strong>' + esc(phrase) + '</strong></p>' : '') +
     (quote ? '<p><small>Lo que dijiste o se citó</small></p><p class="context" lang="en">' + esc(quote) + '</p>' : '') +
     (better ? '<p><small>Propuesta</small></p><p lang="en"><strong>' + esc(better) + '</strong></p>' : '') +
     (why ? '<p>' + esc(why) + '</p>' : '') +
-    (item.kind ? '<p><small>Tipo: ' + esc(evidenceKindLabel(item.kind)) + ' · ' + esc(originLabel(item.origin)) + '</small></p>' : '') +
-    '<p class="sub">Abrir una evidencia no cambia el periodo ni la modalidad seleccionados.</p>' +
+    (item.kind && !isSpeech ? '<p><small>Tipo: ' + esc(evidenceKindLabel(item.kind)) + ' · ' + esc(originLabel(item.origin)) + '</small></p>' : '') +
+    '<p class="sub">Abrir una evidencia no cambia el periodo, la modalidad ni el tipo de tarea seleccionados.</p>' +
     '</section>';
 }
 function progressSummary() {
@@ -1530,14 +1669,24 @@ function progressSummary() {
   const modalityLinks = progressModalityOptions.map(([key, label]) =>
     '<a class="button' + (filters.modality === key ? ' primary' : '') + '" href="' +
     esc(progressFilterHash({modality:key})) + '">' + esc(label) + '</a>').join('');
+  const taskTypeOptions = Array.isArray(doc.task_type_options) ? doc.task_type_options : [];
+  const taskTypeLinks = '<a class="button' + (filters.task_type === 'all' ? ' primary' : '') +
+    '" href="' + esc(progressFilterHash({task_type:'all'})) + '">Todas</a>' +
+    taskTypeOptions.map(option => '<a class="button' +
+      (filters.task_type === option.key ? ' primary' : '') + '" href="' +
+      esc(progressFilterHash({task_type:option.key})) + '">' +
+      esc(option.label) + ' (' + esc(String(option.sessions ?? 0)) + ')</a>').join('');
   const filtersHtml = '<section class="progress-filter-panel" id="progress-filters">' +
     '<div class="progress-filter-group" role="group" aria-label="Periodo"><b>Periodo</b>' +
     '<div class="actions progress-period-filters">' + periodLinks + '</div></div>' +
     '<div class="progress-filter-group" role="group" aria-label="Modalidad"><b>Modalidad</b>' +
     '<div class="actions progress-modality-filters">' + modalityLinks + '</div></div>' +
+    '<div class="progress-filter-group" role="group" aria-label="Tipo de tarea"><b>Tipo de tarea</b>' +
+    '<div class="actions progress-task-type-filters">' + taskTypeLinks + '</div></div>' +
     '<p class="sub">Periodo seleccionado: ' + esc(doc.period?.label || '') +
     ' · Modalidad: ' + esc(doc.modality_label || '') +
-    ' · Solo se comparan ventanas equivalentes de la misma modalidad.</p></section>';
+    ' · Tipo de tarea: ' + esc(doc.task_type_label || 'Todas') +
+    ' · Solo se comparan ventanas equivalentes del mismo tipo de tarea y la misma modalidad.</p></section>';
   const first = doc.first_sample || doc.how_to_start;
   const firstHtml = first ? '<article class="card progress-first-sample" id="progress-first-sample">' +
     '<h2>' + esc(first.title || 'Cómo obtener tu primera muestra') + '</h2>' +
@@ -1807,7 +1956,12 @@ async function send(s) {
   s.draft = '';
   s.updatedAt = now;
   try {
-    await sendState({current:toSessionState(s, 'open')}, {onSuccess:() => {render();}});
+    const saved = await sendState({current:toSessionState(s, 'open')}, {onSuccess:() => {render();}});
+    const savedSpeech = saved?.state?.current?.turns?.[index-1]?.speech;
+    if (savedSpeech && typeof savedSpeech === 'object') {
+      s.turnMeta[index-1] = {...(s.turnMeta[index-1] || {}), speech: savedSpeech};
+      render();
+    }
   } catch (error) {
     if (conflict) conflict.draft = s.draft;
     render();

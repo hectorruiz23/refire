@@ -26,6 +26,7 @@ from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 
 from . import evidence as evidence_module
+from . import fluency as fluency_metrics
 from . import observations, recurrence, speech
 
 DIMENSIONS = (
@@ -118,10 +119,13 @@ _LIMITS = {
     ),
     "fluency": (
         "Solo turnos grabados del alumno con medición acústica local válida; una "
-        "práctica escrita o un audio inválido no es muestra acústica.",
+        "práctica escrita, un audio sin señal o de calidad insuficiente no es muestra acústica.",
         "Sin audio no se puntúa la fluidez; no se infiere pronunciación del texto.",
-        "Palabras por minuto y tasa de articulación usan denominadores explícitos "
-        "(duración útil y duración de habla).",
+        "Palabras por minuto y tasa de articulación usan totales de palabras y "
+        "denominadores explícitos (duración útil y duración de habla).",
+        "Velocidad y continuidad se presentan por separado: una pausa no demuestra "
+        "un bloqueo y una velocidad alta no equivale a C1 ni a una calificación.",
+        "Solo se comparan ventanas equivalentes del mismo tipo de tarea y la misma modalidad.",
     ),
 }
 _DIMENSION_LIMITS_TEXT = {
@@ -311,6 +315,45 @@ def _modality_matches(modality, requested):
     return False
 
 
+_TASK_TYPE_ALL = {"all", "todas", "todos", "any", ""}
+
+
+def _parse_task_type(value):
+    """Normaliza el filtro de tipo de tarea (abierto: ``kind`` de la sesión)."""
+    if value is None:
+        return {"key": "all", "label": "Todas", "selected": None}
+    if isinstance(value, bool):
+        raise ValueError("tipo de tarea desconocido")
+    text = " ".join(str(value).strip().split())
+    if len(text) > 200:
+        raise ValueError("el tipo de tarea es demasiado largo")
+    if text.casefold() in _TASK_TYPE_ALL:
+        return {"key": "all", "label": "Todas", "selected": None}
+    return {"key": text.casefold(), "label": text, "selected": text}
+
+
+def _task_type_of(session, reviews=()):
+    """Tipo de tarea de la sesión: ``task_type`` explícito o ``kind``; revisión como respaldo."""
+    if isinstance(session, dict):
+        for key in ("task_type", "kind"):
+            value = session.get(key)
+            if isinstance(value, str) and value.strip():
+                return " ".join(value.strip().split())
+    for review in reviews or ():
+        if isinstance(review, dict):
+            value = review.get("kind")
+            if isinstance(value, str) and value.strip():
+                return " ".join(value.strip().split())
+    return ""
+
+
+def _task_type_matches(context, requested_key):
+    if requested_key in (None, "all"):
+        return True
+    value = context.get("task_type") or ""
+    return value.strip().casefold() == requested_key
+
+
 def _turns(session):
     """Normaliza turnos (o líneas) sin mirar nada fuera del alumno y Sam."""
     if not isinstance(session, dict):
@@ -333,6 +376,11 @@ def _turns(session):
                     "created_at": raw.get("created_at"),
                     "speech": raw.get("speech") if isinstance(raw.get("speech"), dict)
                     else None,
+                    "discarded": bool(
+                        raw.get("discarded") is True
+                        or raw.get("removed") is True
+                        or raw.get("status") in ("discarded", "undone", "deleted")
+                    ),
                 })
             else:
                 content = raw if isinstance(raw, str) else str(raw)
@@ -342,6 +390,7 @@ def _turns(session):
                     "content": content,
                     "created_at": None,
                     "speech": None,
+                    "discarded": False,
                 })
         return rows
     lines = session.get("lines")
@@ -353,11 +402,12 @@ def _turns(session):
                 "content": line if isinstance(line, str) else str(line),
                 "created_at": None,
                 "speech": None,
+                "discarded": False,
             })
     return rows
 
 
-def _valid_speech(raw):
+def _valid_speech(raw, content=None):
     if not isinstance(raw, dict):
         return False
     flag = raw.get("valid")
@@ -370,51 +420,91 @@ def _valid_speech(raw):
     spoken = _number(raw.get("speech_duration_s"))
     if useful <= 0 or spoken <= 0:
         return False
+    if content is not None and speech.word_count(content) <= 0:
+        return False
     return True
 
 
 def _speech_sample(context, turn_index, turn, raw):
+    """Muestra de audio enlazada al turno y al perfil.
+
+    Las duraciones y pausas vienen del audio medido; el numerador se deriva del
+    texto aceptado actual del turno, de modo que corregir la transcripción
+    actualiza palabras y tasas sin volver a medir el sonido.
+    """
     content = turn.get("content", "")
-    words = _integer(raw.get("word_count"), speech.word_count(content))
+    words = speech.word_count(content)
     useful = round(_number(raw.get("useful_duration_s")), 3)
     spoken = round(_number(raw.get("speech_duration_s")), 3)
-    wpm = _number(raw.get("words_per_minute"), None)
-    if wpm is None and useful > 0:
-        wpm = round(words / useful * 60.0, 2)
-    articulation = _number(raw.get("articulation_rate"), None)
-    if articulation is None and spoken > 0:
-        articulation = round(words / spoken * 60.0, 2)
+    total = round(_number(raw.get("total_duration_s"), useful), 3)
+    wpm = round(words / useful * 60.0, 2) if useful > 0 else None
+    articulation = round(words / spoken * 60.0, 2) if spoken > 0 else None
     moment = turn.get("created_at")
     if _time_value(moment) is None:
         moment = context.get("date_ms")
+    raw_pauses = raw.get("pause_durations_s")
+    pause_durations = (
+        [round(_number(item), 3) for item in raw_pauses[:1000]]
+        if isinstance(raw_pauses, (list, tuple)) else []
+    )
+    mean_segment = raw.get("mean_segment_duration_s")
+    if isinstance(mean_segment, bool) or not isinstance(mean_segment, (int, float)):
+        mean_segment = None
+    else:
+        mean_segment = round(_number(mean_segment), 3)
     return {
         "id": _example_id("fluency", context["id"], turn_index),
         "evidence_id": _example_id("fluency", context["id"], turn_index),
         "dimension": "fluency",
         "source": "speech_measurement",
+        "audio": True,
+        "text": content,
         "session_id": context["id"],
         "session_title": context.get("title", ""),
+        "task_type": context.get("task_type", ""),
+        "kind": context.get("kind", ""),
+        "modality": context.get("modality", ""),
         "turn": turn_index,
+        "turn_id": turn_index,
         "quote": content,
         "occurred_at": moment,
         "date": _local_day(moment),
         "word_count": words,
         "useful_duration_s": useful,
         "speech_duration_s": spoken,
+        "total_duration_s": total,
         "pause_count": _integer(raw.get("pause_count")),
         "pause_duration_s": round(_number(raw.get("pause_duration_s")), 3),
+        "pause_durations_s": pause_durations,
         "segment_count": _integer(raw.get("segment_count")),
-        "mean_segment_duration_s": (
-            round(_number(raw.get("mean_segment_duration_s")), 3)
-            if raw.get("mean_segment_duration_s") is not None else None
-        ),
+        "mean_segment_duration_s": mean_segment,
         "words_per_minute": wpm,
         "articulation_rate": articulation,
         "quality": raw.get("quality", "ok"),
+        "valid": True,
         "algorithm_version": raw.get("algorithm_version"),
+        "unit": fluency_metrics.UNIT_WORDS_PER_MINUTE,
+        "duration_unit": fluency_metrics.UNIT_SECONDS,
+        "units": dict(fluency_metrics.UNITS),
         "denominators_s": {
             "words_per_minute": useful,
             "articulation_rate": spoken,
+        },
+        "speed": {
+            "words_per_minute": wpm,
+            "articulation_rate": articulation,
+            "unit": fluency_metrics.UNIT_WORDS_PER_MINUTE,
+            "level": None,
+            "c1_equivalent": None,
+            "not_a_level": True,
+        },
+        "continuity": {
+            "pause_count": _integer(raw.get("pause_count")),
+            "pause_duration_s": round(_number(raw.get("pause_duration_s")), 3),
+            "segment_count": _integer(raw.get("segment_count")),
+            "mean_segment_duration_s": mean_segment,
+            "unit": fluency_metrics.UNIT_SECONDS,
+            "blockage_inferred": False,
         },
     }
 
@@ -535,13 +625,26 @@ def _collect_contexts(reviews, sessions):
     contexts = []
     for session_id, session in sessions_by_id.items():
         turns = _turns(session)
+        rows = sorted(
+            reviews_by_session.get(session_id, []),
+            key=lambda row: (_review_time(row), str(row.get("id") or "")),
+            reverse=True,
+        )
+        task_type = _task_type_of(session, rows)
         learner_turns = []
-        speech_samples = []
+        pending_speech = []
         invalid_speech = []
         markers = []
         recorded = 0
+        written_turns = 0
+        discarded_turns = 0
+        interlocutor_turns = 0
         for index, turn in enumerate(turns):
+            if turn.get("discarded"):
+                discarded_turns += 1
+                continue
             if turn["author"] != "user":
+                interlocutor_turns += 1
                 continue
             content = turn["content"]
             moment = turn.get("created_at")
@@ -556,17 +659,20 @@ def _collect_contexts(reviews, sessions):
             raw_speech = turn.get("speech")
             if isinstance(raw_speech, dict):
                 recorded += 1
-                if _valid_speech(raw_speech):
-                    speech_samples.append(_speech_sample(
-                        {"id": session_id, "title": session.get("title", ""),
-                         "date_ms": _session_moment(session)},
-                        index, turn, raw_speech,
-                    ))
+                if _valid_speech(raw_speech, content):
+                    pending_speech.append((index, turn, raw_speech))
                 else:
+                    quality = raw_speech.get("quality") or "unreadable"
+                    if (raw_speech.get("valid") in (True, 1)
+                            and quality == "ok"
+                            and speech.word_count(content) <= 0):
+                        quality = "empty_text"
                     invalid_speech.append({
                         "turn": index,
-                        "quality": raw_speech.get("quality", "unreadable"),
+                        "quality": quality,
                     })
+            else:
+                written_turns += 1
             for match in _MARKER_RE.finditer(content):
                 markers.append({
                     "marker": " ".join(match.group(0).lower().split()),
@@ -582,15 +688,12 @@ def _collect_contexts(reviews, sessions):
             modality = "written"
         else:
             modality = "unknown"
-        rows = sorted(
-            reviews_by_session.get(session_id, []),
-            key=lambda row: (_review_time(row), str(row.get("id") or "")),
-            reverse=True,
-        )
         context = {
             "id": session_id,
             "title": session.get("title", ""),
             "kind": session.get("kind", ""),
+            "task_type": task_type,
+            "task_type_key": task_type.casefold() if task_type else "",
             "goal": session.get("goal", ""),
             "status": session.get("status", "closed"),
             "date_ms": _session_moment(session, rows[0] if rows else None),
@@ -600,7 +703,11 @@ def _collect_contexts(reviews, sessions):
             "learner_words": learner_words,
             "questions": questions,
             "modality": modality,
-            "speech_samples": speech_samples,
+            "recorded_turns": recorded,
+            "written_turns": written_turns,
+            "interlocutor_turns": interlocutor_turns,
+            "discarded_turns": discarded_turns,
+            "speech_samples": [],
             "invalid_speech": invalid_speech,
             "markers": markers,
             "marker_count": len(markers),
@@ -608,11 +715,22 @@ def _collect_contexts(reviews, sessions):
             "observations": [],
             "evidence": [],
         }
+        context["speech_samples"] = [
+            _speech_sample(context, index, turn, raw)
+            for index, turn, raw in pending_speech
+        ]
+        if context["speech_samples"]:
+            context["speech_status"] = "valid"
+        elif invalid_speech:
+            context["speech_status"] = "invalid"
+        elif learner_turns:
+            context["speech_status"] = "missing"
+        else:
+            context["speech_status"] = "none"
         context["date"] = _local_day(context["date_ms"])
         context["observations"] = _collect_observations(context)
         contexts.append(context)
     return contexts
-
 
 def _collect_observations(context):
     """Observaciones únicas (última revisión gana) con cita y patrón resueltos."""
@@ -1096,76 +1214,10 @@ def _metric_fluency(contexts):
     samples.sort(key=lambda row: (row.get("occurred_at") or 0,
                                   str(row.get("session_id") or ""),
                                   row.get("turn") or 0))
-    word_count = sum(_integer(sample.get("word_count")) for sample in samples)
-    useful = round(sum(_number(sample.get("useful_duration_s")) for sample in samples), 3)
-    spoken = round(sum(_number(sample.get("speech_duration_s")) for sample in samples), 3)
-    pause_count = sum(_integer(sample.get("pause_count")) for sample in samples)
-    pause_duration = round(sum(_number(sample.get("pause_duration_s")) for sample in samples), 3)
-    segment_count = sum(_integer(sample.get("segment_count")) for sample in samples)
-    mean_segment = (
-        round(sum(_number(sample.get("mean_segment_duration_s")) for sample in samples
-                  if sample.get("mean_segment_duration_s") is not None)
-              / max(1, len(samples)), 3)
-        if samples else None
-    )
-    session_ids = sorted({sample["session_id"] for sample in samples})
-    acoustic_samples = len(samples)
-    has_data = acoustic_samples > 0
-    words_per_minute = None
-    articulation_rate = None
-    if has_data and useful > 0:
-        words_per_minute = round(word_count / useful * 60.0, 2)
-    if has_data and spoken > 0:
-        articulation_rate = round(word_count / spoken * 60.0, 2)
-    versions = sorted({
-        sample.get("algorithm_version") for sample in samples
-        if sample.get("algorithm_version") is not None
-    })
-    result = {
-        "count": word_count if has_data else 0,
-        "numerator": word_count if has_data else 0,
-        "denominator": useful if has_data else None,
-        "denominator_unit": "s_useful",
-        "denominator_label": "segundos útiles de habla",
-        "rate": words_per_minute if has_data else None,
-        "rate_unit": "words_per_minute",
-        "rate_label": "palabras por minuto",
-        "formula": "palabras / duración útil × 60",
-        "count_label": "palabras en muestra acústica",
-        "word_count": word_count if has_data else 0,
-        "useful_duration_s": useful if has_data else 0.0,
-        "speech_duration_s": spoken if has_data else 0.0,
-        "words_per_minute": words_per_minute if has_data else None,
-        "articulation_rate": articulation_rate if has_data else None,
-        "articulation_denominator_s": spoken if has_data else 0.0,
-        "articulation_rate_unit": "words_per_minute_articulation",
-        "pause_count": pause_count if has_data else 0,
-        "pause_duration_s": pause_duration if has_data else 0.0,
-        "segment_count": segment_count if has_data else 0,
-        "mean_segment_duration_s": mean_segment if has_data else None,
-        "denominators_s": {
-            "words_per_minute": useful if has_data else 0.0,
-            "articulation_rate": spoken if has_data else 0.0,
-        },
-        "acoustic_samples": acoustic_samples,
-        "acoustic_sample_count": acoustic_samples,
-        "sample_count": acoustic_samples,
-        "sessions": len(session_ids),
-        "session_ids": session_ids,
-        "samples": samples[:100],
-        "examples": samples[:6],
-        "has_data": has_data,
-        "audio_available": has_data,
-        "abstain": not has_data,
-        "score": None,
-        "m8b": {
-            "source": "speech_measurements",
-            "available": has_data,
-            "required": False,
-            "algorithm_versions": versions,
-        },
-    }
-    if not has_data:
+    result = fluency_metrics.aggregate(samples)
+    result["samples"] = samples[:100]
+    result["examples"] = samples[:6]
+    if not result.get("has_data"):
         result["message"] = (
             "Datos insuficientes. Sin muestra acústica: no se puntúa la fluidez "
             "sin audio. Una práctica escrita no cuenta como muestra acústica."
@@ -1173,9 +1225,12 @@ def _metric_fluency(contexts):
         result["status"] = "insufficient_data"
     else:
         result["message"] = (
-            "Muestra acústica válida de %d turno(s) grabado(s) en %d sesión(es)."
-            % (acoustic_samples, len(session_ids))
+            "Muestra acústica válida de %d turno(s) grabado(s) en %d sesión(es). "
+            "Velocidad y continuidad se presentan por separado; la velocidad no "
+            "es una calificación de nivel ni equivale a C1."
+            % (result.get("acoustic_sample_count", 0), result.get("sessions", 0))
         )
+        result["status"] = "ok"
     return result
 
 
@@ -1248,7 +1303,7 @@ def _window_view(contexts, metrics, label):
 
 def _build_dimension(key, description, filtered_contexts, relevant_contexts, metric_fn,
                      *, window, min_sample, period_info, modality_key,
-                     overall_kwargs=None, window_kwargs=None):
+                     task_type_info=None, overall_kwargs=None, window_kwargs=None):
     overall_kwargs = dict(overall_kwargs or {})
     window_kwargs = dict(window_kwargs or {})
     overall = metric_fn(relevant_contexts, **overall_kwargs)
@@ -1375,6 +1430,20 @@ def _build_dimension(key, description, filtered_contexts, relevant_contexts, met
         },
         "modality": modality_key,
         "modality_label": MODALITY_LABELS[modality_key],
+        "task_type": (
+            task_type_info.get("selected") if isinstance(task_type_info, dict) else None
+        ) or "all",
+        "task_type_label": (
+            task_type_info.get("label") if isinstance(task_type_info, dict)
+            else "Todas"
+        ) or "Todas",
+        "task_type_key": (
+            task_type_info.get("key") if isinstance(task_type_info, dict) else "all"
+        ) or "all",
+        "task_types_present": sorted({
+            context.get("task_type") for context in relevant_contexts
+            if context.get("task_type")
+        }),
         "modalities_present": modalities,
         "sessions": overall.get("sessions", len(relevant_contexts)),
         "session_count": overall.get("sessions", len(relevant_contexts)),
@@ -1458,11 +1527,12 @@ def _global_comparison(contexts, window, min_sample):
 
 
 def build(reviews, sessions, cards=None, evidence=None, *, period=None, modality=None,
-          window=DEFAULT_WINDOW, min_sample=DEFAULT_MIN_SAMPLE, now=None,
+          task_type=None, window=DEFAULT_WINDOW, min_sample=DEFAULT_MIN_SAMPLE, now=None,
           from_date=None, to_date=None) -> dict:
-    """Construye la consulta completa de evolución del alumno (RF-26)."""
+    """Construye la consulta completa de evolución del alumno (RF-26/RF-35)."""
     period_info = _parse_period(period, now=now, from_date=from_date, to_date=to_date)
     modality_key = _parse_modality(modality)
+    task_type_info = _parse_task_type(task_type)
     window_value = _parse_int(window, "window", default=DEFAULT_WINDOW)
     min_value = _parse_int(min_sample, "min_sample", default=DEFAULT_MIN_SAMPLE)
 
@@ -1483,15 +1553,47 @@ def build(reviews, sessions, cards=None, evidence=None, *, period=None, modality
     for context in contexts:
         context["evidence"] = by_session.get(context["id"], [])
 
-    filtered_contexts = [
+    period_contexts = [
         context for context in contexts
         if _in_period(context.get("date_ms"), period_info)
-        and _modality_matches(context.get("modality"), modality_key)
+    ]
+    scope_contexts = [
+        context for context in period_contexts
+        if _modality_matches(context.get("modality"), modality_key)
+    ]
+    task_type_counts = {}
+    for context in scope_contexts:
+        label = context.get("task_type") or ""
+        if not label:
+            continue
+        row = task_type_counts.setdefault(label, {
+            "key": label,
+            "label": label,
+            "sessions": 0,
+            "acoustic_sessions": 0,
+            "acoustic_samples": 0,
+        })
+        row["sessions"] += 1
+        if context.get("speech_samples"):
+            row["acoustic_sessions"] += 1
+            row["acoustic_samples"] += len(context.get("speech_samples") or [])
+    task_type_options = sorted(
+        task_type_counts.values(),
+        key=lambda row: (row["label"].casefold(), row["label"]),
+    )
+    filtered_contexts = [
+        context for context in scope_contexts
+        if _task_type_matches(context, task_type_info["key"])
     ]
     filtered_standalone = [
         record for record in standalone_evidence
         if _in_period(_time_value(record.get("occurred_at")), period_info)
         and modality_key == "all"
+        and (
+            task_type_info["key"] == "all"
+            or str(record.get("task_type") or record.get("kind") or "")
+            .strip().casefold() == task_type_info["key"]
+        )
     ]
     # Las evidencias sueltas sin sesión solo entran al repertorio general (no a
     # ventanas ni a muestras acústicas).
@@ -1529,6 +1631,7 @@ def build(reviews, sessions, cards=None, evidence=None, *, period=None, modality
             key, description, filtered_contexts, relevant, metric_fn,
             window=window_value, min_sample=min_value,
             period_info=period_info, modality_key=modality_key,
+            task_type_info=task_type_info,
             overall_kwargs=overall_kwargs, window_kwargs=window_kwargs,
         )
         dimensions.append(dim)
@@ -1559,6 +1662,80 @@ def build(reviews, sessions, cards=None, evidence=None, *, period=None, modality
         if len(all_examples) >= 8:
             break
     fluency = by_dimension["fluency"]
+    missing_items = []
+    for context in filtered_contexts:
+        if context.get("speech_samples"):
+            continue
+        status = context.get("speech_status", "missing")
+        if status == "invalid":
+            reason = "invalid_quality"
+        elif not context.get("learner_turns"):
+            reason = "no_learner_turns"
+        else:
+            reason = "missing_acoustic_data"
+        missing_items.append({
+            "session_id": context["id"],
+            "session_title": context.get("title", ""),
+            "date": context.get("date"),
+            "kind": context.get("kind", ""),
+            "task_type": context.get("task_type", ""),
+            "modality": context.get("modality", ""),
+            "reason": reason,
+            "invalid_speech": list(context.get("invalid_speech") or []),
+            "written_turns": context.get("written_turns", 0),
+            "message": (
+                "Audio grabado sin calidad suficiente para medir fluidez."
+                if reason == "invalid_quality" else
+                "Sesión sin medición acústica guardada (antigua o práctica escrita); "
+                "no aporta denominadores de audio."
+            ),
+        })
+    missing_acoustic = {
+        "count": len(missing_items),
+        "sessions": [item["session_id"] for item in missing_items],
+        "items": missing_items[:100],
+        "reason": (
+            "Solo los turnos grabados del alumno con medición acústica válida "
+            "alimentan la fluidez; las sesiones escritas, las antiguas sin datos "
+            "acústicos y el audio sin señal quedan fuera de la comparación."
+        ),
+        "needed": (
+            "Para comparar fluidez hace falta audio grabado del alumno con texto "
+            "aceptado y calidad válida; repite una práctica grabada."
+        ),
+        "has_valid_audio": bool(fluency.get("has_data")),
+    }
+    if missing_items:
+        missing_acoustic["message"] = (
+            "Faltan datos acústicos en %d sesión(es). %s"
+            % (len(missing_items), missing_acoustic["needed"])
+        )
+        if not fluency.get("has_data"):
+            fluency["message"] = (
+                "%s %s" % (fluency.get("message", ""), missing_acoustic["message"])
+            ).strip()
+    fluency["missing_acoustic"] = missing_acoustic
+    fluency["missing_for_comparison"] = missing_acoustic
+    excluded_speech = {
+        "interlocutor_turns": sum(
+            context.get("interlocutor_turns", 0) for context in filtered_contexts
+        ),
+        "written_turns": sum(
+            context.get("written_turns", 0) for context in filtered_contexts
+        ),
+        "discarded_turns": sum(
+            context.get("discarded_turns", 0) for context in filtered_contexts
+        ),
+        "invalid_speech_turns": sum(invalid_speech.values()),
+        "invalid_speech": dict(invalid_speech),
+        "note": (
+            "Solo cuentan turnos grabados del alumno con medición válida vigente; "
+            "turnos escritos, audio del interlocutor, audio sin señal o de calidad "
+            "insuficiente y turnos deshechos quedan fuera de la muestra."
+        ),
+    }
+    fluency["excluded"] = excluded_speech
+    fluency["speech_excluded"] = excluded_speech
     total_reviews = sum(len(context.get("reviews") or []) for context in filtered_contexts)
     first_sample = None
     next_step = None
@@ -1583,8 +1760,9 @@ def build(reviews, sessions, cards=None, evidence=None, *, period=None, modality
         }
     elif filtered_empty:
         message = (
-            "No hay sesiones en este periodo o modalidad. Cambia el periodo o la "
-            "modalidad para comparar ventanas equivalentes."
+            "No hay sesiones en este periodo, tipo de tarea o modalidad. Cambia "
+            "el periodo, el tipo de tarea o la modalidad para comparar ventanas "
+            "equivalentes."
         )
         next_step = message
     elif total_sessions == 1:
@@ -1595,8 +1773,8 @@ def build(reviews, sessions, cards=None, evidence=None, *, period=None, modality
         next_step = message
     else:
         message = (
-            "Se comparan ventanas equivalentes de sesiones de la misma modalidad; "
-            "cada dimensión indica su muestra y sus límites."
+            "Se comparan ventanas equivalentes de sesiones del mismo tipo de tarea "
+            "y la misma modalidad; cada dimensión indica su muestra y sus límites."
         )
 
     max_period_evidence = None
@@ -1631,9 +1809,16 @@ def build(reviews, sessions, cards=None, evidence=None, *, period=None, modality
         },
         "modality": modality_key,
         "modality_label": MODALITY_LABELS[modality_key],
+        "task_type": task_type_info["selected"] or "all",
+        "task_type_label": task_type_info["label"],
+        "task_type_key": task_type_info["key"],
+        "task_types": [row["label"] for row in task_type_options],
+        "task_type_options": task_type_options,
         "filters": {
             "period": period_info["key"],
             "modality": modality_key,
+            "task_type": task_type_info["selected"] or "all",
+            "task_type_key": task_type_info["key"],
             "window": window_value,
             "min_sample": min_value,
             "from": period_info["from"],
@@ -1675,10 +1860,19 @@ def build(reviews, sessions, cards=None, evidence=None, *, period=None, modality
             "sessions": "closed sessions",
             "reviews": "done reviews and current observations",
             "evidence": "Mi inglés recovery evidence",
-            "speech": "speech_measurements (M8B) when available",
+            "speech": "speech_measurements (RF-34/M8A-M8B) when available",
             "cards": len(cards or []),
         },
         "m8b": fluency.get("m8b"),
         "fluency_m8b": fluency.get("m8b"),
+        "missing_acoustic": missing_acoustic,
+        "speech_excluded": excluded_speech,
+        "m8a": {
+            "source": "speech_measurements",
+            "available": bool(fluency.get("has_data")),
+            "aggregation": "weighted_totals",
+            "unit": "words_per_minute",
+            "duration_unit": "seconds",
+        },
     }
     return payload
