@@ -490,6 +490,13 @@ class StudioStore:
                 conn.execute(
                     "ALTER TABLE cards ADD COLUMN alternatives TEXT NOT NULL DEFAULT '[]'"
                 )
+            # RF-32: referencias locales de una respuesta de Sam para abrir el
+            # turno original; se guardan solo cuando existen.
+            turn_columns = {
+                row["name"] for row in conn.execute("PRAGMA table_info(turns)")
+            }
+            if "refs" not in turn_columns:
+                conn.execute("ALTER TABLE turns ADD COLUMN refs TEXT")
             # RF-29: intentos de recuperación de una tarjeta con pistas graduadas.
             # Guarda pistas pedidas, primera respuesta y autoevaluación; el
             # vencimiento de la tarjeta solo cambia al finalizar una respuesta.
@@ -580,7 +587,7 @@ class StudioStore:
     @staticmethod
     def _turns(conn, session_id):
         rows = conn.execute(
-            "SELECT position, author, content, model, ms, created_at "
+            "SELECT position, author, content, model, ms, created_at, refs "
             "FROM turns WHERE session_id = ? ORDER BY position ASC",
             (session_id,),
         ).fetchall()
@@ -598,6 +605,19 @@ class StudioStore:
         out = []
         for row in rows:
             item = dict(row)
+            raw_refs = item.pop("refs", None)
+            if raw_refs:
+                try:
+                    parsed = json.loads(raw_refs)
+                except (TypeError, json.JSONDecodeError):
+                    parsed = None
+                if isinstance(parsed, dict):
+                    if parsed.get("references"):
+                        item["references"] = parsed["references"]
+                    if parsed.get("uncertainty"):
+                        item["uncertainty"] = parsed["uncertainty"]
+                elif isinstance(parsed, list) and parsed:
+                    item["references"] = parsed
             if row["position"] in measurements:
                 item["speech"] = measurements[row["position"]]
             out.append(item)
@@ -757,10 +777,28 @@ class StudioStore:
             if ms is not None:
                 ms = _non_negative_int(ms, "ms")
             created_at = _timestamp(turn.get("created_at"))
+            refs = turn.get("references", turn.get("refs"))
+            uncertainty = turn.get("uncertainty")
+            refs_encoded = None
+            if refs is not None or uncertainty is not None:
+                stored_refs = {}
+                if refs:
+                    if not isinstance(refs, list):
+                        raise InvalidRecord("Las referencias del turno deben ser una lista.")
+                    stored_refs["references"] = refs
+                if uncertainty:
+                    if not isinstance(uncertainty, dict):
+                        raise InvalidRecord("La incertidumbre del turno debe ser un objeto.")
+                    stored_refs["uncertainty"] = uncertainty
+                if stored_refs:
+                    try:
+                        refs_encoded = json.dumps(stored_refs, ensure_ascii=False)
+                    except (TypeError, ValueError) as exc:
+                        raise InvalidRecord("Las referencias del turno no son JSON válido.") from exc
             conn.execute(
                 "INSERT INTO turns (session_id, position, author, content, model, ms, "
-                "created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (session_id, index, author, content, model, ms, created_at),
+                "created_at, refs) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (session_id, index, author, content, model, ms, created_at, refs_encoded),
             )
             if author != "user":
                 continue

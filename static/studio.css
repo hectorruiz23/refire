@@ -289,3 +289,16 @@ meter::-webkit-meter-optimum-value{background:var(--accent)}
 .transfer-refs,.transfer-links{margin:8px 0 0}
 .transfer-attempt .actions{margin-top:12px}
 @media(max-width:720px){.transfer-comparison{padding:12px}.transfer-side-by-side{grid-template-columns:1fr}.transfer-attempt .actions button{flex:1 1 auto;text-align:center}}
+
+.memory-list{display:grid;gap:10px;margin:12px 0 18px}
+.memory-item{border:1px solid var(--edge);border-radius:14px;padding:12px 14px;background:var(--paper)}
+.memory-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px}
+.memory-head .tag{margin-bottom:0}
+.memory-text{margin:4px 0 6px;white-space:pre-line}
+.memory-item .actions{margin-top:8px}
+.turn-references{margin-top:10px;border-top:1px dashed var(--edge);padding-top:8px}
+.turn-references ol{margin:6px 0;padding-left:18px;display:grid;gap:8px}
+.turn-references li{border-left:3px solid var(--lilac);padding-left:10px}
+.turn-references li .badge{margin-right:4px}
+.turn-references p{margin:4px 0}
+.uncertainty-note{margin:8px 0 0}

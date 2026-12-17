@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from lib import (  # noqa: E402
-    agent, audio, coach, config, oral_reference, reviews, session, shadow,
+    agent, audio, coach, config, memory, oral_reference, reviews, session, shadow,
     shadow_youtube, speech, srs, store, studio, talk, text, transfer, vault,
 )
 
@@ -173,6 +173,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/studio/state":
                 with store.open_studio() as studio_store:
                     payload = studio.state_payload(studio_store)
+                return self._json(200, {"ok": True, **payload})
+            if path in ("/api/studio/memory", "/api/studio/memories"):
+                with store.open_studio() as studio_store:
+                    payload = studio.memory_payload(studio_store)
                 return self._json(200, {"ok": True, **payload})
             if path in ("/api/studio/recall", "/api/studio/card/recall",
                         "/api/studio/cards/recall", "/api/studio/vocabulary/recall"):
@@ -488,7 +492,20 @@ class Handler(BaseHTTPRequestHandler):
                             if measurement is not None:
                                 result["speech"] = measurement
                     else:
-                        result = coach.handle(action, self._json_body())
+                        body = self._json_body()
+                        if action == "reply" and isinstance(body, dict) and body.get("tutor") is True:
+                            lines = body.get("lines") if isinstance(body.get("lines"), list) else []
+                            question = lines[-1] if lines and isinstance(lines[-1], str) else ""
+                            with store.open_studio() as studio_store:
+                                selected = memory.select_for_tutor(
+                                    studio_store,
+                                    question=question,
+                                    session_id=body.get("session"),
+                                    goal=body.get("goal"),
+                                )
+                            body = dict(body)
+                            body["memory"] = selected
+                        result = coach.handle(action, body)
                 except coach.Problem as exc:
                     raise ApiError(exc.status, exc.code, str(exc)) from exc
                 return self._json(200, {"ok": True, **result})
@@ -511,6 +528,11 @@ class Handler(BaseHTTPRequestHandler):
                 body = self._json_body()
                 with store.open_studio() as studio_store:
                     payload = studio.save_state(studio_store, body)
+                return self._json(200, {"ok": True, **payload})
+            if path in ("/api/studio/memory", "/api/studio/memories"):
+                body = self._json_body()
+                with store.open_studio() as studio_store:
+                    payload = studio.handle_memory(studio_store, body)
                 return self._json(200, {"ok": True, **payload})
             if path == "/api/studio/import":
                 body = self._json_body()

@@ -7,7 +7,7 @@ const button = (label, action, id = '', primary = false) =>
 const tag = text => `<span class="tag">${esc(text)}</span>`;
 const storeKey = 'refire.studio.1';
 const markerKey = 'refire.studio.migration.1';
-let db = {notes:'', history:[], cards:[], audio:true, preview:false, current:null, pending:[], evidence:[], recurring:null, progress:null, planner:null, oralReference:null};
+let db = {notes:'', memories:[], history:[], cards:[], audio:true, preview:false, current:null, pending:[], evidence:[], recurring:null, progress:null, planner:null, oralReference:null};
 let versions = {sessions:{}, reviews:{}, jobs:{}, cards:{}, preferences:0};
 let serverState = null;
 let connection;
@@ -153,6 +153,12 @@ function sessionTurnsState(s) {
     if (index % 2 && meta.speech && typeof meta.speech === 'object' && !Array.isArray(meta.speech)) {
       row.speech = meta.speech;
     }
+    if (index % 2 === 0 && Array.isArray(meta.references) && meta.references.length) {
+      row.references = meta.references;
+    }
+    if (index % 2 === 0 && meta.uncertainty && typeof meta.uncertainty === 'object') {
+      row.uncertainty = meta.uncertainty;
+    }
     return row;
   });
 }
@@ -215,8 +221,8 @@ function toCardState(card) {
   return out;
 }
 function toPreferencesState() {
-  return {notes: db.notes || '', audio: !!db.audio, preview: !!db.preview,
-    model: db.model || ''};
+  return {notes: db.notes || '', memories: Array.isArray(db.memories) ? db.memories : [],
+    audio: !!db.audio, preview: !!db.preview, model: db.model || ''};
 }
 function expectedFor(state) {
   const expected = {sessions:{}, reviews:{}, jobs:{}, cards:{}};
@@ -259,6 +265,7 @@ function applyServer(payload) {
   const previousModel = db.model;
   db = {
     notes: typeof prefs.notes === 'string' ? prefs.notes : '',
+    memories: Array.isArray(prefs.memories) ? prefs.memories : [],
     audio: typeof prefs.audio === 'boolean' ? prefs.audio : true,
     preview: typeof prefs.preview === 'boolean' ? prefs.preview : false,
     model: typeof prefs.model === 'string' && prefs.model ? prefs.model : (previousModel || ''),
@@ -291,6 +298,8 @@ function sessionToLocal(session) {
     if (turn.model != null || turn.ms != null) metrics[index] = {model:turn.model ?? null, ms:turn.ms ?? null};
     const meta = {created_at:turn.created_at, model:turn.model ?? null, ms:turn.ms ?? null};
     if (turn.speech && typeof turn.speech === 'object' && !Array.isArray(turn.speech)) meta.speech = turn.speech;
+    if (Array.isArray(turn.references) && turn.references.length) meta.references = turn.references;
+    if (turn.uncertainty && typeof turn.uncertainty === 'object') meta.uncertainty = turn.uncertainty;
     turnMeta.push(meta);
   }
   return {
@@ -1577,7 +1586,8 @@ function chat() {
       return `<div class="bubble ${i%2?'mine':''}"><small>${i%2?'Tú':s.tutor?'Sam':'Interlocutor'}</small><p lang="en">${esc(l)}</p>
       ${speechLine}
       ${i%2?'':button('Escuchar','listen',i)}
-      ${s.metrics?.[i] ? '<small> '+esc(modelLabel(s.metrics[i].model))+' · '+(s.metrics[i].ms/1000).toFixed(2)+' s de modelo</small>' : ''}</div>`;
+      ${s.metrics?.[i] ? '<small> '+esc(modelLabel(s.metrics[i].model))+' · '+(s.metrics[i].ms/1000).toFixed(2)+' s de modelo</small>' : ''}
+      ${i%2 ? '' : citationsBlock(s.turnMeta?.[i])}</div>`;
     }).join('')}</div>
     <div class="card"><textarea id="draft" maxlength="3900" aria-label="Tu intervención" placeholder="Habla o escribe en inglés…">${esc(s.draft)}</textarea>
     <div class="actions">${button('● Grabar','mic','',true)}${button('Enviar','send')}${button('Silenciar','stop')}</div>
@@ -2999,7 +3009,36 @@ function progress() {
     ${db.pending.map(pendingCard).join('')}
     ${db.history.map(review).join('') || (db.pending.length ? '' : '<p>Termina una conversación para ver tu primera revisión.</p>')}`;
 }
+const memoryKindLabels = {goal:'Meta explícita', note:'Recuerdo autorizado', inference:'Inferencia personal'};
+function memoryKindLabel(kind, id) { return id === 'notes' ? 'Nota general' : (memoryKindLabels[kind] || String(kind || 'Recuerdo')); }
+function memoryRow(item) {
+  const id = item.id || 'notes';
+  return `<article class="memory-item" data-memory="${esc(id)}">
+    <div class="memory-head">${tag(memoryKindLabel(item.kind, id))}
+      ${item.authorized === false ? '<span class="badge badge-pending">Sin autorizar</span>' : ''}
+      ${item.source === 'inferred' ? '<span class="badge">Inferencia confirmada</span>' : ''}</div>
+    <p class="memory-text">${esc(item.text || '')}</p>
+    <div class="actions">${button('Editar','memory-edit',id)}${button('Borrar','memory-delete',id)}</div>
+  </article>`;
+}
+function citationsBlock(meta) {
+  const refs = Array.isArray(meta?.references) ? meta.references : [];
+  const uncertainty = meta?.uncertainty && typeof meta.uncertainty === 'object' ? meta.uncertainty : null;
+  const warning = uncertainty?.required
+    ? `<p class="observation-warning uncertainty-note" role="status">${esc(uncertainty.message || 'Sin muestra comparable: Sam no puede confirmar una tendencia todavía.')}</p>` : '';
+  if (!refs.length) return warning;
+  return `<div class="turn-references"><small>Fuentes citadas por Sam · pulsa para abrir el turno original</small>
+    <ol>${refs.map(ref => `<li data-reference="${esc(ref.id || '')}">
+      <span class="badge">${esc(ref.pattern || ref.category || 'Evidencia')}</span>
+      ${ref.quote ? `<span class="context" lang="en">${esc(ref.quote)}</span>` : ''}
+      ${ref.better ? `<small lang="en"> → ${esc(ref.better)}</small>` : ''}
+      ${ref.href ? `<a class="turn-link" href="${esc(ref.href)}">Abrir turno ${Number.isInteger(Number(ref.turn)) ? Number(ref.turn) + 1 : ''}</a>` : ''}
+    </li>`).join('')}</ol>${warning}</div>`;
+}
 function settings() {
+  const memories = Array.isArray(db.memories) ? db.memories : [];
+  const legacyNote = typeof db.notes === 'string' && db.notes.trim()
+    ? {id:'notes', text:db.notes.trim(), kind:'note', authorized:true, source:'explicit'} : null;
   return `<div class="narrow"><h1>Preferencias</h1><div class="card">
     <label for="model">Modelo de conversación · ${esc(connection.provider)}</label>
     ${connection.default ? `<select id="model">${Object.entries(connection.models).map(([id,name])=>
@@ -3007,12 +3046,26 @@ function settings() {
     <small>Se aplica desde el siguiente turno. Cada respuesta indica el tiempo del modelo, sin transcripción ni voz.</small>`
     : '<small>Sin conexión directa. Configura OPENCODE_GO_API_KEY y reinicia Refire.</small>'}
     <p class="sub">Análisis y reintentos · ${esc(modelLabel(connection.review_model))} mediante OpenCode Go.</p>
-    <label for="notes">Lo que quieres que Sam recuerde</label>
+    <h2>Recuerdos de Sam</h2>
+    <p class="sub">Solo se envían a Sam las metas explícitas y los recuerdos autorizados que veas aquí, con la evidencia relevante recuperada por id. Puedes consultarlos, editarlos y borrarlos; el personaje de las escenas no recibe este contexto.</p>
+    ${memories.length || legacyNote ? `<div class="memory-list">${(legacyNote ? [legacyNote, ...memories] : memories).map(memoryRow).join('')}</div>`
+      : '<p class="sub">Todavía no hay recuerdos guardados.</p>'}
+    <label for="memory-text">Añadir recuerdo</label>
+    <textarea id="memory-text" maxlength="950" placeholder="Una meta explícita o un recuerdo que autorices para Sam"></textarea>
+    <label for="memory-kind">Tipo</label>
+    <select id="memory-kind">
+      <option value="goal">Meta explícita</option>
+      <option value="note">Recuerdo autorizado</option>
+      <option value="inference">Inferencia personal (pide confirmación)</option>
+    </select>
+    <div class="actions">${button('Añadir recuerdo','memory-add','',true)}</div>
+    <label for="notes">Nota general (recuerdo autorizado)</label>
     <textarea id="notes" maxlength="950" placeholder="Mi trabajo, mis objetivos, mis intereses…">${esc(db.notes)}</textarea>
+    <small>La nota general también aparece arriba como recuerdo editable y borrable.</small>
     <label><input id="auto" type="checkbox" ${db.audio?'checked':''}> Leer las respuestas en voz alta</label>
     <label><input id="preview" type="checkbox" ${db.preview?'checked':''}> Revisar la transcripción antes de enviarla</label>
     ${button('Guardar','settings','',true)}</div>
-    <p>El estudio guarda tu conversación en curso, las revisiones, las expresiones y las preferencias en el servidor local. El audio se procesa localmente. El texto se envía al modelo configurado. Sam recibe tus notas y objetivos recientes.</p>
+    <p>El estudio guarda tu conversación en curso, las revisiones, las expresiones y las preferencias en el servidor local. El audio se procesa localmente. El texto se envía al modelo configurado. Sam recibe solo el contexto personal seleccionado y acotado; nunca toda la base.</p>
     <p>La grabación termina automáticamente a los 90 segundos. Puedes encadenar tantos turnos como quieras. Para pedir una pista en español, escribe en el desplegable de ayuda.</p>
     <div class="actions">${button('Exportar datos','export')}${button('Borrar datos del profesor','clear')}</div></div>`;
 }
@@ -3205,11 +3258,8 @@ async function send(s) {
   if (line.length>4000) throw Error('Acorta la respuesta a 4000 caracteres.');
   if (!line) throw Error('Graba o escribe una respuesta.');
   const lines = [...s.lines,line];
-  const notes = [db.notes, s.target && 'Prompt for this phrase without revealing it: '+s.target,
-    ...db.history.slice(0,3).map(r=>r.title+' — '+r.focus),
-    ...due().slice(0,3).map(c=>'Elicit indirectly: '+c.phrase)]
-    .filter(Boolean).join('\n').slice(0,3000) || 'First conversation';
-  const reply = await request('reply',{session:s.session,kind:s.target?'Repaso':s.kind,lines,role:s.role,tutor:s.tutor,notes:s.tutor?notes:undefined});
+  const reply = await request('reply',{session:s.session,kind:s.target?'Repaso':s.kind,lines,
+    role:s.role,tutor:s.tutor,goal:s.goal});
   if (reply.text.length>4000) throw Error('Respuesta demasiado larga. Intenta reformular la pregunta.');
   cancelDraftSave();
   const now = Date.now();
@@ -3224,6 +3274,8 @@ async function send(s) {
   if (speech) s.turnMeta[index-1].speech = speech;
   else delete s.turnMeta[index-1].speech;
   s.turnMeta[index] = {...(s.turnMeta[index]||{}), created_at:now, model:reply.model, ms:reply.ms};
+  if (Array.isArray(reply.references) && reply.references.length) s.turnMeta[index].references = reply.references;
+  if (reply.uncertainty && typeof reply.uncertainty === 'object') s.turnMeta[index].uncertainty = reply.uncertainty;
   s.pendingSpeech = null;
   s.draft = '';
   s.updatedAt = now;
@@ -3559,6 +3611,28 @@ async function mic(s) {
     recorder=null;
     throw e;
   }
+}
+function applyMemoryPayload(payload) {
+  if (Array.isArray(payload.memories)) db.memories = payload.memories;
+  if (payload.preferences && typeof payload.preferences === 'object') {
+    if (typeof payload.preferences.notes === 'string') db.notes = payload.preferences.notes;
+    db.memories = Array.isArray(payload.preferences.memories) ? payload.preferences.memories : db.memories;
+  } else if (typeof payload.notes === 'string') {
+    db.notes = payload.notes;
+  }
+  if (payload.version != null) versions.preferences = payload.version;
+  if (serverState?.preferences) {
+    serverState.preferences = {...serverState.preferences,
+      notes: db.notes, memories: db.memories};
+  }
+}
+async function memoryAction(payload) {
+  const result = await fetchJson('/api/studio/memory', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body:JSON.stringify(payload)
+  });
+  applyMemoryPayload(result);
+  return result;
 }
 async function act(action,id) {
   const s=db.current, c=db.cards[id], [time,index]=String(id).split('-');
@@ -4067,6 +4141,39 @@ async function act(action,id) {
         }});
       }
       break;
+    case 'memory-add': {
+      const field = $('memory-text');
+      const text = (field ? field.value : '').trim();
+      if (!text) throw Error('Escribe un recuerdo o una meta explícita.');
+      const kind = $('memory-kind')?.value || 'note';
+      let confirmed = false;
+      if (kind === 'inference') {
+        if (!confirm('Sam propone guardar esta inferencia personal: «'+text+'». ¿Confirmas que quieres almacenarla?')) return;
+        confirmed = true;
+      }
+      const payload = {action:'add', text, kind,
+        source: kind === 'inference' ? 'inferred' : 'explicit'};
+      if (confirmed) payload.confirm = true;
+      await memoryAction(payload);
+      notice(kind === 'inference' ? 'Inferencia personal autorizada y guardada.' : 'Recuerdo guardado.');
+      return render();
+    }
+    case 'memory-edit': {
+      const current = id === 'notes' ? {text:db.notes || ''}
+        : (db.memories || []).find(item => item.id === id);
+      if (!current) throw Error('Ese recuerdo ya no está disponible.');
+      const text = prompt('Editar recuerdo', current.text || '')?.trim();
+      if (!text || text === current.text) return;
+      await memoryAction({action:'edit', id, text});
+      notice('Recuerdo actualizado.');
+      return render();
+    }
+    case 'memory-delete': {
+      if (!confirm('¿Borrar este recuerdo? Sam dejará de usarlo en la siguiente petición.')) return;
+      await memoryAction({action:'delete', id});
+      notice('Recuerdo borrado. Sam ya no lo recibirá.');
+      return render();
+    }
     case 'settings':
       if ($('model')) db.model=$('model').value;
       db.notes=$('notes').value.trim();db.audio=$('auto').checked;db.preview=$('preview').checked;

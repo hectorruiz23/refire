@@ -11,7 +11,7 @@ import json
 import time
 from collections import OrderedDict
 
-from . import evidence, observations, oral_reference, planner, practice, progress, recall, recurrence, store, transfer
+from . import evidence, memory, observations, oral_reference, planner, practice, progress, recall, recurrence, store, transfer
 
 MAX_TEXT = 4000
 MAX_LONG_TEXT = 10000
@@ -125,6 +125,21 @@ class InvalidPractice(StudioError):
 class PracticeNotFound(StudioError):
     code = "practice_not_found"
     status = 404
+
+
+class InvalidMemory(StudioError):
+    code = "invalid_memory"
+    status = 422
+
+
+class MemoryNotFound(StudioError):
+    code = "memory_not_found"
+    status = 404
+
+
+class MemoryConfirmationRequired(StudioError):
+    code = "confirmation_required"
+    status = 409
 
 
 def _practice_exception(exc) -> StudioError:
@@ -697,7 +712,13 @@ def _normalize_preferences(data):
     audio = _bool(source.get("audio"), "audio", default=True)
     preview = _bool(source.get("preview"), "preview", default=False)
     model = _text(source.get("model"), "model", default="", limit=MAX_ID)
-    return {"notes": notes, "audio": audio, "preview": preview, "model": model}
+    try:
+        memories = memory.normalize_memory_list(source.get("memories"))
+
+    except ValueError as exc:
+        raise InvalidImport(str(exc)) from exc
+    return {"notes": notes, "audio": audio, "preview": preview, "model": model,
+            "memories": memories}
 
 
 def normalize_legacy(payload) -> dict:
@@ -928,6 +949,28 @@ def _validate_turn(turn, label):
     for key in ("created_at",):
         if key in turn and turn[key] is not None:
             _int(turn[key], "%s.%s" % (label, key), min_value=0, exc=InvalidState)
+    if "references" in turn and turn["references"] is not None:
+        refs = _list(turn["references"], "%s.references" % label, limit=20,
+                     exc=InvalidState)
+        for ref_index, ref in enumerate(refs):
+            _obj(ref, "%s.references[%d]" % (label, ref_index), InvalidState)
+            if "id" in ref:
+                _identifier(ref.get("id"), "%s.references[%d].id" % (label, ref_index),
+                            exc=InvalidState)
+        try:
+            encoded = json.dumps(refs, ensure_ascii=False)
+        except (TypeError, ValueError) as error:
+            raise InvalidState("%s.references no es JSON válido." % label) from error
+        if len(encoded) > MAX_ITEM_JSON:
+            raise InvalidState("%s.references supera el límite de tamaño." % label)
+    if "uncertainty" in turn and turn["uncertainty"] is not None:
+        _obj(turn["uncertainty"], "%s.uncertainty" % label, InvalidState)
+        try:
+            encoded = json.dumps(turn["uncertainty"], ensure_ascii=False)
+        except (TypeError, ValueError) as error:
+            raise InvalidState("%s.uncertainty no es JSON válido." % label) from error
+        if len(encoded) > MAX_ITEM_JSON:
+            raise InvalidState("%s.uncertainty supera el límite de tamaño." % label)
 
 
 def _validate_session(session, label):
@@ -1071,6 +1114,11 @@ def validate_state(state):
                 _bool(prefs[key], "preferences.%s" % key, exc=InvalidState)
         if "model" in prefs and prefs["model"] is not None:
             _text(prefs["model"], "preferences.model", limit=MAX_ID, exc=InvalidState)
+        if "memories" in prefs and prefs["memories"] is not None:
+            try:
+                memory.normalize_memory_list(prefs["memories"])
+            except ValueError as exc:
+                raise InvalidState(str(exc)) from exc
         try:
             encoded = json.dumps(prefs, ensure_ascii=False)
         except (TypeError, ValueError) as error:
@@ -1287,6 +1335,16 @@ def save_state(store_obj, body) -> dict:
                     ]
                 rows.append(review)
             clean[key] = rows
+    if isinstance(clean.get("preferences"), dict):
+        prefs_clean = dict(clean["preferences"])
+        if "memories" in prefs_clean and prefs_clean["memories"] is not None:
+            try:
+                prefs_clean["memories"] = memory.normalize_memory_list(
+                    prefs_clean["memories"], now=store.now_ms()
+                )
+            except ValueError as exc:
+                raise InvalidState(str(exc)) from exc
+            clean["preferences"] = prefs_clean
     # Alias habituales de las alternativas válidas de una tarjeta.
     if isinstance(clean.get("cards"), list):
         normalized_cards = []
@@ -2654,6 +2712,221 @@ def _legacy_card(card: dict) -> dict:
     return out
 
 
+def memory_payload(store_obj) -> dict:
+    """Recuerdos editables de Sam (RF-32)."""
+    prefs = store_obj.load_preferences()
+    notes = prefs.get("notes") if isinstance(prefs.get("notes"), str) else ""
+    memories = memory.stored_memories(prefs)
+    return {
+        "memories": memories,
+        "notes": notes,
+        "preferences": prefs,
+        "version": store_obj.preferences_version(),
+    }
+
+
+def _memory_body_text(body, *, limit=memory.MAX_MEMORY_TEXT):
+    text = body.get("text")
+    if not isinstance(text, str) or not text.strip() or len(text.strip()) > limit:
+        raise InvalidMemory("Escribe un recuerdo de hasta %d caracteres." % limit)
+    return text.strip()
+
+
+def _save_preferences_checked(store_obj, prefs, expected_version=None):
+    current = store_obj.preferences_version()
+    expected = expected_version if expected_version is not None else current
+    result = store_obj.save_preferences(prefs, expected_version=expected)
+    saved = store_obj.load_preferences()
+    return saved, result["version"]
+
+
+def handle_memory(store_obj, body) -> dict:
+    """Añade, edita, propone, confirma o borra recuerdos desde Preferencias."""
+    if not isinstance(body, dict):
+        raise InvalidMemory("El cuerpo debe ser un objeto JSON.")
+    action = body.get("action")
+    action = action.strip().casefold() if isinstance(action, str) else ""
+    prefs = store_obj.load_preferences()
+    try:
+        memories = memory.normalize_memory_list(prefs.get("memories"))
+    except ValueError as exc:
+        raise InvalidMemory(str(exc)) from exc
+    if action in ("", "list") and "text" not in body and "id" not in body:
+        return memory_payload(store_obj)
+    if action in ("propose", "suggest"):
+        text = _memory_body_text(body)
+        kind = memory.normalize_kind(body.get("kind", "inference"))
+        if kind is None:
+            raise InvalidMemory("El tipo de recuerdo no es válido.")
+        source = memory.normalize_source(
+            body.get("source", "inferred"), kind
+        )
+        if source != "inferred" and kind != "inference":
+            source = "inferred"
+        proposal = memory.make_memory(
+            text, kind=kind if kind == "inference" else "inference",
+            source="inferred", authorized=False, now=store.now_ms(),
+        )
+        payload = memory_payload(store_obj)
+        payload.update({
+            "proposed": proposal,
+            "proposal": proposal,
+            "needs_confirmation": True,
+            "saved": False,
+        })
+        return payload
+    if action in ("add", "create", "save", "confirm", "approve") or (
+        not action and "text" in body
+    ):
+        text = _memory_body_text(body)
+        kind = memory.normalize_kind(body.get("kind", "note"))
+        if kind is None:
+            raise InvalidMemory("El tipo de recuerdo no es válido.")
+        source = memory.normalize_source(body.get("source", "explicit"), kind)
+        if kind == "inference":
+            source = "inferred"
+        inferred = source == "inferred" or kind == "inference"
+        confirmed = (
+            body.get("confirm") is True or body.get("confirmed") is True
+            or body.get("authorized") is True or action in ("confirm", "approve")
+        )
+        if inferred and not confirmed:
+            raise MemoryConfirmationRequired(
+                "Confirma antes de guardar una inferencia personal sobre el alumno."
+            )
+        requested_id = body.get("id")
+        if requested_id is not None:
+            _identifier(requested_id, "id", exc=InvalidMemory)
+        now = store.now_ms()
+        item = memory.make_memory(
+            text, kind=kind, source=source,
+            authorized=True if inferred else bool(body.get("authorized", True)),
+            now=now, memory_id=requested_id or None,
+        )
+        existing_ids = {row["id"] for row in memories}
+        while item["id"] in existing_ids:
+            item = memory.make_memory(
+                text, kind=kind, source=source,
+                authorized=item["authorized"], now=now + len(existing_ids) + 1,
+            )
+        memories.append(item)
+        new_prefs = dict(prefs)
+        new_prefs["memories"] = memories
+        saved, version = _save_preferences_checked(
+            store_obj, new_prefs, body.get("expected_version")
+        )
+        return {
+            "memory": item,
+            "memories": memory.stored_memories(saved),
+            "notes": saved.get("notes") if isinstance(saved.get("notes"), str) else "",
+            "preferences": saved,
+            "version": version,
+            "saved": True,
+            "needs_confirmation": False,
+        }
+    if action in ("edit", "update", "modify"):
+        memory_id = _identifier(body.get("id"), "id", exc=InvalidMemory)
+        if memory_id is None:
+            raise InvalidMemory("Falta el id del recuerdo.")
+        if memory_id in ("notes", "legacy-notes"):
+            text = _memory_body_text(body, limit=MAX_LONG_TEXT)
+            new_prefs = dict(prefs)
+            new_prefs["notes"] = text
+            saved, version = _save_preferences_checked(
+                store_obj, new_prefs, body.get("expected_version")
+            )
+            return {
+                "memory": {
+                    "id": "notes", "text": text, "kind": "note",
+                    "authorized": True, "source": "explicit",
+                    "created_at": 0, "updated_at": store.now_ms(),
+                },
+                "memories": memory.stored_memories(saved),
+                "notes": saved.get("notes", ""),
+                "preferences": saved,
+                "version": version,
+                "status": "updated",
+            }
+        found = None
+        for item in memories:
+            if item["id"] == memory_id:
+                found = item
+                break
+        if found is None:
+            raise MemoryNotFound("No existe el recuerdo %s." % memory_id)
+        text = _memory_body_text(body)
+        kind = found["kind"]
+        if "kind" in body:
+            normalized_kind = memory.normalize_kind(body.get("kind"))
+            if normalized_kind is None:
+                raise InvalidMemory("El tipo de recuerdo no es válido.")
+            kind = normalized_kind
+        source = found["source"]
+        if kind == "inference":
+            source = "inferred"
+        elif source == "inferred" and kind != "inference":
+            source = "explicit"
+        updated = dict(found)
+        updated.update({
+            "text": text,
+            "kind": kind,
+            "source": source,
+            "updated_at": store.now_ms(),
+        })
+        if body.get("kind") is not None:
+            updated["authorized"] = bool(found.get("authorized"))
+        for index, item in enumerate(memories):
+            if item["id"] == memory_id:
+                memories[index] = updated
+                break
+        new_prefs = dict(prefs)
+        new_prefs["memories"] = memories
+        saved, version = _save_preferences_checked(
+            store_obj, new_prefs, body.get("expected_version")
+        )
+        return {
+            "memory": updated,
+            "memories": memory.stored_memories(saved),
+            "notes": saved.get("notes") if isinstance(saved.get("notes"), str) else "",
+            "preferences": saved,
+            "version": version,
+            "status": "updated",
+        }
+    if action in ("delete", "remove", "forget"):
+        memory_id = _identifier(body.get("id"), "id", exc=InvalidMemory)
+        if memory_id is None:
+            raise InvalidMemory("Falta el id del recuerdo.")
+        if memory_id in ("notes", "legacy-notes"):
+            new_prefs = dict(prefs)
+            new_prefs["notes"] = ""
+            saved, version = _save_preferences_checked(
+                store_obj, new_prefs, body.get("expected_version")
+            )
+            return {
+                "deleted": True, "id": memory_id,
+                "memories": memory.stored_memories(saved),
+                "notes": "",
+                "preferences": saved,
+                "version": version,
+            }
+        kept = [item for item in memories if item["id"] != memory_id]
+        if len(kept) == len(memories):
+            raise MemoryNotFound("No existe el recuerdo %s." % memory_id)
+        new_prefs = dict(prefs)
+        new_prefs["memories"] = kept
+        saved, version = _save_preferences_checked(
+            store_obj, new_prefs, body.get("expected_version")
+        )
+        return {
+            "deleted": True, "id": memory_id,
+            "memories": memory.stored_memories(saved),
+            "notes": saved.get("notes") if isinstance(saved.get("notes"), str) else "",
+            "preferences": saved,
+            "version": version,
+        }
+    raise InvalidMemory("Acción de recuerdo desconocida.")
+
+
 def export_document(store_obj) -> dict:
     """Documento JSON exportable y reimportable con la misma forma que la copia local."""
     state = store_obj.load_state()
@@ -2666,6 +2939,7 @@ def export_document(store_obj) -> dict:
         "audio": bool(prefs.get("audio", True)),
         "preview": bool(prefs.get("preview", False)),
         "model": prefs.get("model", "") if isinstance(prefs.get("model"), str) else "",
+        "memories": memory.stored_memories(prefs),
         "current": _legacy_current(state["current"]) if state.get("current") else None,
         "history": [_legacy_review(review) for review in state.get("history") or []],
         "pending": [_legacy_pending(review) for review in state.get("pending") or []],

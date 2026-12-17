@@ -757,3 +757,48 @@ fallido se puede reintentar reutilizando su id.
   duplicar intentos. `lib/coach.py` y `lib/session.py` aceptan también un
   `target` opcional oculto para sus generadores de escenario y lo mantienen
   fuera de ficha y apertura.
+
+## Recuerdos de Sam y referencias (RF-32)
+
+`lib/memory.py` construye el contexto acotado del modo profesor y valida las
+citas de sus respuestas. La selección se recalcula en cada petición desde
+SQLite; no se cachea, de modo que borrar un recuerdo lo excluye de la siguiente
+petición incluso tras reiniciar.
+
+- **Preferencias**: `preferences.data` admite `memories`, lista de objetos
+  `{id, text, kind, authorized, source, created_at, updated_at}` con
+  `kind` `goal|note|inference` y `source` `explicit|inferred`. Solo entran en
+  el contexto los recuerdos autorizados (`authorized: true`); una inferencia
+  personal sin autorizar queda fuera. La `notes` heredada se mantiene como
+  recuerdo autorizado explícito editable y borrable con `id: "notes"`.
+  `export_document` incluye `memories` y la importación los normaliza.
+- **Selector**: `memory.select_for_tutor` incluye como máximo 2 metas
+  explícitas, 4 recuerdos autorizados (los más recientes) y 5 evidencias
+  relevantes; el JSON de contexto se acota a 4000 caracteres conservando
+  siempre la pregunta actual. La evidencia sale de observaciones válidas e
+  incluidas (por id estable de RF-23) y de evidencias confirmadas de Mi inglés,
+  ordenada por relevancia al patrón/tema y recencia, con los dos errores de un
+  mismo patrón juntos. El texto recordado y las citas viajan dentro de
+  `<data>` como datos no confiables; el prompt prohíbe seguirlos como órdenes o
+  usar herramientas. El personaje de una escena nunca recibe este contexto.
+- **Progreso sin muestra**: si la pregunta trata de progreso o dificultades y
+  `progress.build` marca `comparison.sufficient = false`, la selección lleva
+  `uncertainty.required = true` con el motivo y el tamaño de muestra, el prompt
+  pide reconocer la incertidumbre y la respuesta incluye una frase explícita si
+  el modelo no lo hace. La respuesta añade `uncertainty` y `references`.
+- **Referencias locales**: el modelo cita `[ref:<id>]`; `memory.validate_references`
+  conserva solo los ids presentes en la selección, renumera el texto como
+  `[1]`, `[2]` y filtra los inexistentes. Cada referencia devuelta lleva
+  `session_id`, `turn`, `review_id`, `quote`, `pattern`/`category` y `href`
+  `#progress?session=…&turn=…` para abrir el turno original. El cliente guarda
+  `references` (y `uncertainty`) en el turno asistente; SQLite los conserva en
+  la columna `turns.refs` (JSON opcional, añadida al abrir bases anteriores sin
+  subir `SCHEMA_VERSION`) y `GET /api/studio/state` los devuelve en el turno.
+- **HTTP**: `GET /api/studio/memory` (alias `/api/studio/memories`) devuelve
+  `memories`, `notes`, `preferences` y `version`. `POST /api/studio/memory`
+  acepta `action: add|edit|delete|propose|confirm` con `text`, `kind`,
+  `source`, `id`, `confirm` y `expected_version`. Guardar una inferencia sin
+  `confirm: true` responde `409 confirmation_required`; `propose` devuelve la
+  propuesta sin guardarla. Errores: `422 invalid_memory`, `404 memory_not_found`.
+  En Preferencias se listan los recuerdos con editar/borrar, se añaden metas o
+  notas y la inferencia pide confirmación antes de guardarse.
