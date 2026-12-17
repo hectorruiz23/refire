@@ -999,31 +999,69 @@ function watch(job) {
     }
   };
 }
-async function completePending(job, result) {
-  const now = Date.now();
-  const reviewState = toReviewState(job, 'done', {
-    strength:result.strength, focus:result.focus, next:result.next, items:result.items,
-    model:result.model ?? job.model, job:{state:'done', finished_at:now}
+function applyReviewSlice(payload) {
+  const state = payload.state || {};
+  const freshVersions = payload.versions || {};
+  serverState = {...(serverState || {}), ...state};
+  versions = {
+    sessions: {...(versions.sessions || {}), ...(freshVersions.sessions || {})},
+    reviews: {...(freshVersions.reviews || {})},
+    jobs: {...(freshVersions.jobs || {})},
+    cards: {...(versions.cards || {}), ...(freshVersions.cards || {})},
+    preferences: freshVersions.preferences ?? versions.preferences
+  };
+  db.history = (state.history || []).map(reviewToLocal);
+  const previous = new Map(db.pending.map(job => [job.id, job]));
+  db.pending = (state.pending || []).map(review => {
+    const local = pendingToLocal(review);
+    const old = previous.get(local.id);
+    return old ? Object.assign(old, local) : local;
   });
+  updateLocalVersions();
+  renderRecovery();
+  updateBadge();
+}
+async function syncReviewState() {
+  const fresh = await getServerState();
+  applyReviewSlice(fresh);
+  return fresh;
+}
+function refreshReviewView() {
+  if (route() === 'progress') render();
+  else updateBadge();
+}
+async function completePending(job, result) {
+  // El servidor ya persistió revisión y trabajo en una transacción: releemos el
+  // estado sin escribir la sesión en curso ni tocar su borrador.
   try {
-    await sendState({history:[reviewState]}, {onSuccess:() => {
-      db.pending = db.pending.filter(item => item !== job);
-      const entry = {...job, ...result, id:job.id, reviewId:job.reviewId || job.id,
-        session:job.session, time:job.time || now, createdAt:job.createdAt || job.time || now,
-        updatedAt:now, job:null};
-      entry.version = versions.reviews?.[entry.reviewId];
-      db.history.push(entry);
-      db.history.sort((a,b)=>b.time-a.time);
-      db.unread = route()!=='progress';
-      updateBadge();
-      if (!db.unread) render();
-    }});
-    updateBadge();
+    await syncReviewState();
   } catch {
+    const now = Date.now();
+    db.pending = db.pending.filter(item => item !== job && item.id !== job.id);
+    const entry = {...job, ...result, id:job.id, reviewId:job.reviewId || job.id,
+      session:job.session, time:job.time || now, createdAt:job.createdAt || job.time || now,
+      updatedAt:now, job:null, error:null, error_code:null, state:'done'};
+    if (!db.history.some(item => (item.reviewId || item.id) === (entry.reviewId || entry.id)))
+      db.history.push(entry);
+    db.history.sort((a,b)=>b.time-a.time);
     renderRecovery();
   }
+  db.unread = route() !== 'progress';
+  updateBadge();
+  if (!db.unread) render();
 }
 async function failPending(job, message, code='review_failed') {
+  // Si el servidor ya guardó el fallo (o la interrupción), manda su estado.
+  try {
+    const fresh = await syncReviewState();
+    const reviewId = job.reviewId || job.id;
+    const known = [...(fresh.state.pending || []), ...(fresh.state.history || [])]
+      .some(review => review.id === reviewId);
+    if (known) {
+      refreshReviewView();
+      return;
+    }
+  } catch { /* sin conexión: conservamos la copia local */ }
   const updated = {...job, error:message, error_code:code, state:'failed'};
   const reviewState = toReviewState(updated, 'failed', {
     error_detail:message, error_code:code, job:{state:'failed', finished_at:Date.now()}
@@ -1044,20 +1082,57 @@ async function failPending(job, message, code='review_failed') {
     refreshJob(job);
   }
 }
+async function reconcileSubmitted(job, error) {
+  try {
+    const fresh = await syncReviewState();
+    const reviewId = job.reviewId || job.id;
+    if ((fresh.state.history || []).some(review => review.id === reviewId)) {
+      db.unread = route() !== 'progress';
+      updateBadge();
+      if (route() === 'progress') render();
+      return;
+    }
+    const pending = (fresh.state.pending || []).find(review => review.id === reviewId);
+    if (!pending) {
+      await failPending(job, error.message, error.code || 'review_failed');
+      return;
+    }
+    const local = db.pending.find(item => item.reviewId === reviewId || item.id === job.id);
+    if (local?.error) {
+      refreshReviewView();
+      return;
+    }
+    // Aunque el POST no confirmara, el trabajo guardado en /api/studio/state sigue
+    // siendo la fuente de verdad: el SSE lo recupera sin volver a cobrar.
+    watch(local || job);
+  } catch {
+    job.error = error.message || 'No se pudo confirmar el envío.';
+    job.error_code = error.code || 'review_unknown';
+    refreshJob(job);
+  }
+}
 async function submitReview(job) {
   try {
-    await request('reviews',{id:job.id,session:job.session,lines:job.dialogue,goal:job.goal});
+    await request('reviews',{id:job.id, review_id:job.reviewId || job.id,
+      session:job.session, lines:job.dialogue, goal:job.goal,
+      attempt:job.attempt || 1, model:job.model});
     job.accepted=true;
     watch(job);
   } catch (error) {
+    if (error.status === 409) {
+      try { await syncReviewState(); refreshReviewView(); } catch { /* conserva la copia local */ }
+      return;
+    }
     setTimeout(()=>{
-      void failPending(job, error.message, 'review_failed');
+      void reconcileSubmitted(job, error);
     },250);
   }
 }
 function resumePending() {
   for (const job of db.pending) {
-    if (!job.error && job.state !== 'failed') void submitReview(job);
+    if (job.error || job.state === 'failed') continue;
+    if (job.state === 'running' || job.state === 'done') watch(job);
+    else void submitReview(job);
   }
 }
 function finish(s, remembered=false) {
