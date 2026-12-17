@@ -599,3 +599,49 @@ no aparece en título, subtítulo, audio ni texto accesible. El audio del botón
   `level_before`/`level_after`, `interval_days`, `created_at`, `updated_at`,
   `answered_at`, `version`) se crea al abrir bases anteriores sin subir
   `SCHEMA_VERSION`, como `evidence` y `job_meta`.
+## Repetir la evaluación y comparar resultados (RF-37)
+
+`lib/oral_reference.py` amplía la referencia oral opcional sin crear tablas ni
+estado propio: la repetición y el historial se guardan como nuevas filas de
+`oral_evaluations` y el resultado anterior nunca se sobrescribe.
+
+- **Repetición elegida por el alumno**: `POST /api/studio/oral-reference` acepta
+  `action: "repeat"` (alias `retry`, `repetir`), con `task_id`/`function`
+  opcional para elegir la función oral. La nueva evaluación queda enlazada con
+  `reference_evaluation_id`/`previous_evaluation_id`/`repeat_of`, conserva la
+  referencia anterior intacta y crea dos tareas de la misma función: una
+  **comparable** (misma consigna guardada) y otra **inédita** (`variant:
+  "unseen"`, `unseen: true`, `prompt_id` `rf37:<función>:unseen:v1`). Las
+  tareas declaran `function`, `task_type`, `difficulty` (`B2`), `rubric_id`,
+  `rubric_version`, `modality_family`, `modality_expected` y `compatibility_key`
+  para registrar qué comparten. Cada respuesta de `GET/POST` incluye
+  `invitation` con `available`, `when: "student_choice"`, `automatic: false` e
+  `interrupts_conversation: false`; `action: "defer"` (alias `postpone`,
+  `aplazar`) devuelve la invitación marcada como aplazada sin crear ni cerrar
+  evaluaciones.
+- **Comparación por dimensión**: el documento incluye `comparison` (alias
+  `compare`) cuando hay dos evaluaciones; contiene `previous`/`current` con
+  `id`, fechas, `rubric_id`/`rubric_version`, `function`, `difficulty` y
+  `modality`; `comparable_task`, `unseen_task`/`unseen_tasks` (la tarea inédita
+  se identifica aparte) y `dimensions`/`by_dimension`. Cada dimensión expone
+  `status`/`classification` (`progress`, `regression`, `stable`,
+  `contradictory_evidence`, `not_comparable`, `insufficient_evidence`), `delta`
+  (nulo si no es comparable), `aligned_evidence`/`quotes` con citas y enlaces a
+  las muestras de ambas evaluaciones, `aids` con recuentos por tarea y
+  explicación de diferencias, `limitations`/`limitation_codes` y una explicación
+  legible. Si cambia la rúbrica, el tipo de actividad, la dificultad o la
+  modalidad se responde `comparable: false` y `status: "not_comparable"` con el
+  aviso correspondiente y sin delta. La ausencia de audio válido deja la
+  dimensión `fluency` sin comparar (`audio_missing`). `orientation_note` y
+  `orientative: true` explican el carácter orientativo.
+- **Objetivo siguiente**: `next_objective` (alias `recommendation`) propone una
+  dimensión prioritaria con `title`, `objective`, `reason`, `evidence_refs` y
+  una `practice` existente (`kind: "scene"`, `scene_index`, `scene_title`,
+  `href: "#practice"`, `opens_existing: true`) que la interfaz abre con el
+  flujo de práctica ya implementado. `GET /api/studio/oral-reference`,
+  `GET /api/studio/state` y `GET /api/studio/progress` exponen el mismo
+  documento; `history`/`reference`/`previous_evaluation` conservan cada
+  resultado con `date`/`evaluated_at`, `created_at`, `updated_at`, `samples`,
+  `tasks` y su `rubric_version` histórica. Una evaluación parcial, sin audio o
+  fallida por el evaluador no borra el historial anterior ni el material
+  guardado.
