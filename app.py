@@ -24,7 +24,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from lib import (  # noqa: E402
     agent, audio, coach, config, memory, oral_reference, reviews, session, shadow,
-    shadow_youtube, speech, srs, store, studio, talk, text, transfer, tutor_plan, vault,
+    shadow_youtube, speech, srs, store, studio, talk, text, transfer, tutor_plan,
+    vault, voice_compare, voice_diagnostics,
 )
 
 MAX_BODY = 4 * 1024 * 1024
@@ -38,15 +39,18 @@ def _log(message: str) -> None:
 
 
 def _audio_log(entry: dict) -> None:
-    """Una línea JSON por respuesta de voz en data/audio-log.jsonl.
+    """Una línea JSON por intento de voz en data/audio-log.jsonl.
 
-    Sin esto, cuando el reconocedor no te entiende solo queda la sensación de "me ha dicho que
-    me he equivocado" y no hay forma de saber qué oyó. Es también el histórico para medir.
+    Es el histórico local para medir aciertos y latencia. Por privacidad (RF-38)
+    guarda solo metadatos y duraciones: nunca audio, texto del alumno ni claves.
     """
+    allowed = ("at", "drill", "pattern", "match", "close", "duration_s",
+               "pauses", "bytes", "engine", "stage", "ms")
+    clean = {key: entry[key] for key in allowed if key in entry}
     try:
         path = config.data_dir() / "audio-log.jsonl"
         with open(path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            fh.write(json.dumps(clean, ensure_ascii=False) + "\n")
     except OSError:
         pass
 
@@ -367,6 +371,32 @@ class Handler(BaseHTTPRequestHandler):
                         raise ApiError(404, "not_found", "no existe card %s" % card_id)
                     payload = studio.card_evidence_payload(studio_store, card_id)
                 return self._json(200, {"ok": True, **payload})
+            if path in ("/api/studio/voice", "/api/studio/voices",
+                        "/api/studio/voice/status", "/api/studio/voice-comparison",
+                        "/api/voice/status"):
+                payload = {
+                    "voice": voice_compare.voice_status(),
+                    "comparison": voice_compare.load_report(),
+                    "latency": voice_diagnostics.summarize(voice_diagnostics.load()),
+                    "guide": {
+                        "title": "Guía de escucha manual reproducible",
+                        "path": voice_compare.GUIDE_PATH,
+                        "criteria": ["inteligibilidad", "entonación", "fatiga"],
+                        "phrases": [item["id"] for item in voice_compare.PHRASES],
+                    },
+                }
+                return self._json(200, {"ok": True, **payload})
+            if path in ("/api/studio/diagnostics", "/api/studio/voice/diagnostics",
+                        "/api/studio/voice-diagnostics", "/api/studio/latency",
+                        "/api/studio/voice/latency", "/api/voice/diagnostics",
+                        "/api/voice/latency"):
+                records = voice_diagnostics.load()
+                return self._json(200, {
+                    "ok": True,
+                    "records": records,
+                    "summary": voice_diagnostics.summarize(records),
+                    "manual_edit_excluded": True,
+                })
             if path == "/api/studio/export":
                 with store.open_studio() as studio_store:
                     document = studio.export_document(studio_store)
@@ -530,6 +560,22 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/talk/end":
                 return self._talk_end()
 
+            if path in ("/api/studio/diagnostics", "/api/studio/voice/diagnostics",
+                        "/api/studio/voice-diagnostics", "/api/studio/latency",
+                        "/api/studio/voice/latency", "/api/voice/diagnostics",
+                        "/api/voice/latency"):
+                body = self._json_body()
+                try:
+                    record = voice_diagnostics.append(body)
+                except voice_diagnostics.DiagnosticsError as exc:
+                    raise ApiError(422, exc.code, str(exc)) from exc
+                records = voice_diagnostics.load()
+                return self._json(200, {
+                    "ok": True,
+                    "record": record,
+                    "summary": voice_diagnostics.summarize(records),
+                    "manual_edit_excluded": True,
+                })
             if path in ("/api/studio/oral-reference", "/api/studio/oral",
                         "/api/studio/reference", "/api/studio/evaluation",
                         "/api/studio/evaluations", "/api/studio/initial-reference"):
@@ -913,8 +959,6 @@ class Handler(BaseHTTPRequestHandler):
             "at": datetime.now().replace(microsecond=0).isoformat(),
             "drill": item_id,
             "pattern": item.get("pattern"),
-            "expected": expected,
-            "transcript": transcript,
             "match": bool(match),
             "close": bool(close),
             "duration_s": result.get("duration_s", 0.0),

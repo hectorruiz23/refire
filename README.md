@@ -95,6 +95,17 @@ alternativas válidas y marca la ausencia de oportunidad sin concluir olvido. Si
 generación, la revisión original sigue disponible y se puede reintentar sin duplicar
 intentos.
 
+La espera entre que terminas de hablar y empieza a sonar la respuesta se mide en el
+navegador por fases —transcripción, generación, síntesis y espera de reproducción— y
+excluye el tiempo de revisión o edición manual; el tiempo del modelo que ya se muestra
+junto a cada respuesta se conserva aparte con su etiqueta. En Preferencias se ve el
+estado de las voces locales, el resumen con muestras, mediana, percentil 95 y fallos, y
+la guía de escucha manual. Piper sigue siendo la voz por defecto: Kokoro solo se indica
+si ya está instalado, sin descargar motores ni pesos; sin voz local se conserva el modo
+escrito. El procedimiento de comparación y el contrato están en
+[docs/voice-latency.md](docs/voice-latency.md) y
+[docs/voice-listening-guide.md](docs/voice-listening-guide.md).
+
 El estudio guarda tus conversaciones, revisiones, expresiones y preferencias en SQLite
 (`REFIRE_DATA/studio.sqlite3`), dentro del equipo. Al abrir la app por primera vez en un
 navegador que ya tenga la copia antigua de `refire.studio.1`, muestra un recuento y pide
@@ -182,6 +193,7 @@ se ve el panel:
 | `REFIRE_AGENT_CMD` | comando que consulta al modelo (ver «Enchufar un modelo») |
 | `REFIRE_AGENT_FIXTURE` | ruta a un fichero: `call_agent` devuelve su contenido (tests) |
 | `REFIRE_VOICEKIT` | TOML del motor de voz (por defecto `~/.config/refire/voicekit.toml`) |
+| `REFIRE_TTS_ENGINE` | motor de voz local elegido (`piper` por defecto; Kokoro solo si está disponible) |
 | `REFIRE_SCENARIO_PROMPT` | prompt del escenario (por defecto `~/.config/refire/scenario.md`) |
 | `REFIRE_SHADOW_PYTHON` | intérprete del analizador de shadowing (opcional) |
 | `REFIRE_SHADOW_WORKER` | script del analizador de shadowing (opcional) |
@@ -265,6 +277,9 @@ Todo JSON UTF-8. Errores: `{"ok": false, "error": "<código>", "detail": "..."}`
 | POST | `/api/talk/end` | cierra la sesión y devuelve el informe |
 | GET | `/api/talk/events?since=N` | instantánea de eventos de la sesión de voz |
 | GET | `/api/tts` | `?text=` → WAV leído en inglés |
+| GET | `/api/studio/voice` | estado de Piper/Kokoro, última comparación local y resumen de latencia |
+| GET | `/api/studio/diagnostics` | lecturas saneadas y resumen (muestras, mediana, p95, fallos) de la espera de voz |
+| POST | `/api/studio/diagnostics` | registra una medición de fases (sin audio, texto del alumno ni credenciales) |
 | GET | `/api/studio/practice` | catálogo y sesión de las actividades guiadas; `?activity=…&task=…&session_id=…&now=…` |
 | POST | `/api/studio/practice` | `{action: start\|answer\|retry\|skip\|next\|correct\|help\|complete\|abandon, session_id, …}` |
 | GET | `/api/studio/transfer` | segundo intento y transferencia enlazados; `?review_id=…&session_id=…&attempt_id=…&kind=…` |
@@ -307,6 +322,11 @@ lib/transfer.py        segundo intento y transferencia enlazados a una revisión
 lib/tutor_plan.py      plan de práctica desde la conversación, lanzamiento y retorno (RF-33)
 lib/audio.py           multipart + faster-whisper opcional + pausas en WAV
 lib/speech.py          medición local del habla: voz, pausas y ritmo (docs/speech-metrics.md)
+lib/voice_metrics.py    estadísticas y reparto de fases de la espera de voz (RF-38)
+lib/voice_diagnostics.py registro local privado de duraciones de voz (RF-38)
+lib/voice_compare.py   disponibilidad Piper/Kokoro y comparación local en CPU (RF-38)
+static/voice-latency.js instrumentación de fases en el navegador (RF-38)
+scripts/voice_compare.py comparador local de voces con frases propias (RF-38)
 lib/shadow.py          banco de frases, tomas y llamada al analizador (curvas)
 lib/shadow_ingest.py   segmentación, filtro de calidad/deduplicado y banco (puro, con tests)
 lib/shadow_youtube.py  descarga con yt-dlp + trabajo de ingesta en segundo plano

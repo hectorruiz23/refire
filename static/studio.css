@@ -323,3 +323,21 @@ meter::-webkit-meter-optimum-value{background:var(--accent)}
 .tutor-next-block h3{margin:0 0 6px;font-size:18px}
 .tutor-home-card{border-color:var(--accent);background:#fdfcff}
 @media(max-width:720px){.tutor-plan .planner-main button,.tutor-resume .planner-main button{flex:1 1 auto}}
+
+/* Voz y tiempos de respuesta (RF-38) */
+.voice-panel{border-color:#dcd8ea;background:#fff}
+.voice-panel h2{margin-top:0}
+.voice-panel h3{font-size:18px;margin:18px 0 6px}
+.voice-engines{list-style:none;padding:0;margin:10px 0;display:grid;gap:6px}
+.voice-engines li{border-left:3px solid var(--lilac);padding:4px 0 4px 10px}
+.voice-metric-group{border-left:3px solid var(--accent);padding:6px 0 6px 12px;margin:10px 0}
+.voice-metric-group p{margin:3px 0}
+.voice-metric-group small{color:var(--muted);font-size:13px}
+.voice-comparison{border-top:1px dashed var(--edge);margin-top:10px;padding-top:6px}
+.voice-comparison-empty{margin:8px 0}
+.voice-guide{border-top:1px dashed var(--edge);margin-top:14px;padding-top:4px}
+.voice-guide ol{margin:6px 0;padding-left:20px}
+.voice-guide li{margin:4px 0}
+.badge-simulated{background:#fdf0d5;color:#8a5a00}
+.voice-latency{margin:8px 0 0;color:var(--muted);font-size:13px}
+.voice-panel code{background:var(--lilac);border-radius:6px;padding:1px 6px;font-size:13px}
