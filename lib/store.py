@@ -1,0 +1,1061 @@
+"""Almacén SQLite del estudio.
+
+Guarda sesiones, turnos ordenados, preferencias, tarjetas, revisiones y trabajos de
+análisis. El contrato público está en ``docs/studio-storage.md``. No conoce HTTP ni el
+navegador: los endpoints y la migración de localStorage llegan en M1B.
+"""
+from __future__ import annotations
+
+import contextlib
+import json
+import sqlite3
+import threading
+import time
+import uuid
+from pathlib import Path
+
+from . import config
+
+SCHEMA_VERSION = 1
+
+MIGRATIONS = {
+    1: (
+        """
+        CREATE TABLE sessions (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT '',
+            kind TEXT NOT NULL DEFAULT '',
+            goal TEXT NOT NULL DEFAULT '',
+            role TEXT NOT NULL DEFAULT '',
+            tutor INTEGER NOT NULL DEFAULT 0 CHECK (tutor IN (0, 1)),
+            target TEXT NOT NULL DEFAULT '',
+            hint TEXT NOT NULL DEFAULT '',
+            draft TEXT NOT NULL DEFAULT '',
+            aids INTEGER NOT NULL DEFAULT 0 CHECK (aids >= 0),
+            status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'closed')),
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1)
+        )
+        """,
+        """
+        CREATE TABLE turns (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL CHECK (position >= 0),
+            author TEXT NOT NULL CHECK (author IN ('assistant', 'user')),
+            content TEXT NOT NULL,
+            model TEXT,
+            ms INTEGER,
+            created_at INTEGER NOT NULL,
+            UNIQUE (session_id, position)
+        )
+        """,
+        "CREATE INDEX idx_turns_session ON turns(session_id, position)",
+        """
+        CREATE TABLE preferences (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            data TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1)
+        )
+        """,
+        """
+        CREATE TABLE cards (
+            id TEXT PRIMARY KEY,
+            phrase TEXT NOT NULL,
+            cue TEXT NOT NULL DEFAULT '',
+            level INTEGER NOT NULL DEFAULT 0 CHECK (level >= 0),
+            uses INTEGER NOT NULL DEFAULT 0 CHECK (uses >= 0),
+            due INTEGER NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1)
+        )
+        """,
+        """
+        CREATE TABLE reviews (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+            status TEXT NOT NULL DEFAULT 'pending'
+                CHECK (status IN ('pending', 'done', 'failed')),
+            goal TEXT NOT NULL DEFAULT '',
+            kind TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL DEFAULT '',
+            model TEXT,
+            turns_count INTEGER NOT NULL DEFAULT 0 CHECK (turns_count >= 0),
+            aids INTEGER NOT NULL DEFAULT 0 CHECK (aids >= 0),
+            strength TEXT NOT NULL DEFAULT '',
+            focus TEXT NOT NULL DEFAULT '',
+            next TEXT NOT NULL DEFAULT '',
+            items TEXT NOT NULL DEFAULT '[]',
+            error_code TEXT,
+            error_detail TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1)
+        )
+        """,
+        """
+        CREATE TABLE jobs (
+            id TEXT PRIMARY KEY,
+            review_id TEXT NOT NULL REFERENCES reviews(id) ON DELETE CASCADE,
+            session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+            attempt INTEGER NOT NULL DEFAULT 1 CHECK (attempt >= 1),
+            kind TEXT NOT NULL DEFAULT 'review',
+            state TEXT NOT NULL DEFAULT 'queued'
+                CHECK (state IN ('queued', 'running', 'done', 'failed')),
+            model TEXT,
+            error_code TEXT,
+            error_detail TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            started_at INTEGER,
+            finished_at INTEGER,
+            version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
+            UNIQUE (review_id, attempt)
+        )
+        """,
+        "CREATE INDEX idx_jobs_review ON jobs(review_id, attempt)",
+    ),
+}
+
+
+class StoreError(Exception):
+    """Error del almacén que el siguiente hito traducirá a un código HTTP."""
+
+    code = "store_error"
+
+
+class VersionConflict(StoreError):
+    """La versión esperada no coincide con la guardada: otra escritura ganó."""
+
+    code = "version_conflict"
+
+    def __init__(self, entity: str, key: str, expected, current):
+        self.entity = entity
+        self.key = key
+        self.expected = expected
+        self.current = current
+        super().__init__(
+            "Conflicto de versión en %s %s: esperada %s, actual %s."
+            % (entity, key, expected, current)
+        )
+
+
+class InvalidRecord(StoreError):
+    """Faltan campos obligatorios o algún valor no cumple el esquema."""
+
+    code = "invalid_record"
+
+
+def now_ms() -> int:
+    """Marca de tiempo en milisegundos, igual que ``Date.now()`` en el navegador."""
+    return int(time.time() * 1000)
+
+
+def _timestamp(value, default=None) -> int:
+    if value is None:
+        return now_ms() if default is None else default
+    if isinstance(value, bool):
+        raise InvalidRecord("La marca de tiempo debe ser un entero en milisegundos.")
+    try:
+        stamp = int(value)
+    except (TypeError, ValueError) as exc:
+        raise InvalidRecord("La marca de tiempo debe ser un entero en milisegundos.") from exc
+    if stamp < 0:
+        raise InvalidRecord("La marca de tiempo no puede ser negativa.")
+    return stamp
+
+
+def _optional_timestamp(value):
+    if value is None:
+        return None
+    return _timestamp(value)
+
+
+def _non_negative_int(value, field: str, default: int = 0) -> int:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        raise InvalidRecord("El campo %s debe ser un entero no negativo." % field)
+    try:
+        number = int(value)
+    except (TypeError, ValueError) as exc:
+        raise InvalidRecord("El campo %s debe ser un entero no negativo." % field) from exc
+    if number < 0:
+        raise InvalidRecord("El campo %s debe ser un entero no negativo." % field)
+    return number
+
+
+def _identifier(value, field: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise InvalidRecord("El campo %s necesita un identificador no vacío." % field)
+    return value
+
+
+def _text(value, field: str, default: str = "") -> str:
+    if value is None:
+        return default
+    if not isinstance(value, str):
+        raise InvalidRecord("El campo %s debe ser texto." % field)
+    return value
+
+
+class StudioStore:
+    """Almacén con una conexión SQLite por hilo y transacciones explícitas."""
+
+    def __init__(self, path=None):
+        self.path = Path(path).expanduser() if path is not None else config.studio_path()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._local = threading.local()
+
+    def connection(self) -> sqlite3.Connection:
+        """Devuelve la conexión del hilo actual, creando el esquema si hace falta."""
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = sqlite3.connect(str(self.path), timeout=5.0, isolation_level=None)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA busy_timeout = 5000")
+            self._local.conn = conn
+            self._ensure_schema()
+        return conn
+
+    def close(self) -> None:
+        """Cierra la conexión del hilo actual; cada hilo cierra la suya."""
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
+            conn.close()
+            del self._local.conn
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    @contextlib.contextmanager
+    def _write(self):
+        conn = self.connection()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield conn
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        else:
+            conn.execute("COMMIT")
+
+    @contextlib.contextmanager
+    def _read(self):
+        conn = self.connection()
+        conn.execute("BEGIN")
+        try:
+            yield conn
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        else:
+            conn.execute("COMMIT")
+
+    def _ensure_schema(self) -> None:
+        with self._write() as conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS schema_migrations ("
+                "version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)"
+            )
+            applied = {
+                row["version"]
+                for row in conn.execute("SELECT version FROM schema_migrations")
+            }
+            newest = 0
+            for version in sorted(MIGRATIONS):
+                if version in applied:
+                    newest = max(newest, version)
+                    continue
+                for statement in MIGRATIONS[version]:
+                    conn.execute(statement)
+                conn.execute(
+                    "INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)",
+                    (version, now_ms()),
+                )
+                newest = max(newest, version)
+            if newest:
+                conn.execute("PRAGMA user_version = %d" % newest)
+
+    def schema_versions(self) -> list[int]:
+        """Versiones de esquema aplicadas, en orden."""
+        with self._read() as conn:
+            return [row["version"] for row in conn.execute(
+                "SELECT version FROM schema_migrations ORDER BY version ASC"
+            )]
+
+    def schema_version(self) -> int:
+        versions = self.schema_versions()
+        return versions[-1] if versions else 0
+
+    # --- sesiones y turnos -------------------------------------------------
+
+    @staticmethod
+    def _session_row(conn, session_id):
+        return conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+
+    @staticmethod
+    def _turns(conn, session_id):
+        rows = conn.execute(
+            "SELECT position, author, content, model, ms, created_at "
+            "FROM turns WHERE session_id = ? ORDER BY position ASC",
+            (session_id,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def _session_out(self, conn, row):
+        item = dict(row)
+        item["tutor"] = bool(item["tutor"])
+        item["turns"] = self._turns(conn, item["id"])
+        return item
+
+    def _save_session(self, conn, data: dict, expected_version=None) -> dict:
+        if not isinstance(data, dict):
+            raise InvalidRecord("La sesión debe ser un objeto.")
+        session_id = data.get("id")
+        if session_id is None:
+            session_id = uuid.uuid4().hex
+        session_id = _identifier(session_id, "id")
+        existing = self._session_row(conn, session_id)
+
+        if existing is None:
+            if expected_version is not None and int(expected_version) != 0:
+                raise VersionConflict("session", session_id, expected_version, None)
+            created_at = _timestamp(data.get("created_at"))
+            updated_at = _timestamp(data.get("updated_at"), created_at)
+            values = {
+                "id": session_id,
+                "title": _text(data.get("title"), "title"),
+                "kind": _text(data.get("kind"), "kind"),
+                "goal": _text(data.get("goal"), "goal"),
+                "role": _text(data.get("role"), "role"),
+                "tutor": 1 if data.get("tutor") else 0,
+                "target": _text(data.get("target"), "target"),
+                "hint": _text(data.get("hint"), "hint"),
+                "draft": _text(data.get("draft"), "draft"),
+                "aids": _non_negative_int(data.get("aids"), "aids"),
+                "status": _text(data.get("status"), "status", "open"),
+                "created_at": created_at,
+                "updated_at": updated_at,
+                "version": 1,
+            }
+            conn.execute(
+                "INSERT INTO sessions (id, title, kind, goal, role, tutor, target, hint, "
+                "draft, aids, status, created_at, updated_at, version) "
+                "VALUES (:id, :title, :kind, :goal, :role, :tutor, :target, :hint, "
+                ":draft, :aids, :status, :created_at, :updated_at, :version)",
+                values,
+            )
+            status = "created"
+            version = 1
+        else:
+            current = existing["version"]
+            if expected_version is not None and int(expected_version) != current:
+                raise VersionConflict("session", session_id, expected_version, current)
+            updated_at = _timestamp(data.get("updated_at"))
+            values = {
+                "id": session_id,
+                "title": _text(data.get("title", existing["title"]), "title"),
+                "kind": _text(data.get("kind", existing["kind"]), "kind"),
+                "goal": _text(data.get("goal", existing["goal"]), "goal"),
+                "role": _text(data.get("role", existing["role"]), "role"),
+                "tutor": 1 if data.get("tutor", bool(existing["tutor"])) else 0,
+                "target": _text(data.get("target", existing["target"]), "target"),
+                "hint": _text(data.get("hint", existing["hint"]), "hint"),
+                "draft": _text(data.get("draft", existing["draft"]), "draft"),
+                "aids": _non_negative_int(
+                    data.get("aids", existing["aids"]), "aids", existing["aids"]
+                ),
+                "status": _text(data.get("status", existing["status"]), "status"),
+                "created_at": existing["created_at"],
+                "updated_at": updated_at,
+                "version": current + 1,
+            }
+            conn.execute(
+                "UPDATE sessions SET title=:title, kind=:kind, goal=:goal, role=:role, "
+                "tutor=:tutor, target=:target, hint=:hint, draft=:draft, aids=:aids, "
+                "status=:status, updated_at=:updated_at, version=:version "
+                "WHERE id=:id AND version=:current",
+                {**values, "current": current},
+            )
+            status = "updated"
+            version = current + 1
+
+        if "turns" in data or "lines" in data:
+            self._replace_turns(conn, session_id, data)
+        return {"id": session_id, "status": status, "version": version}
+
+    def _replace_turns(self, conn, session_id: str, data: dict) -> None:
+        if "turns" in data:
+            raw_turns = data.get("turns")
+            if raw_turns is None:
+                raw_turns = []
+            if not isinstance(raw_turns, list):
+                raise InvalidRecord("Los turnos deben ser una lista ordenada.")
+        else:
+            raw_lines = data.get("lines")
+            if not isinstance(raw_lines, list):
+                raise InvalidRecord("Las líneas deben ser una lista ordenada.")
+            raw_turns = [
+                {
+                    "author": "assistant" if index % 2 == 0 else "user",
+                    "content": line,
+                }
+                for index, line in enumerate(raw_lines)
+            ]
+        conn.execute("DELETE FROM turns WHERE session_id = ?", (session_id,))
+        for index, turn in enumerate(raw_turns):
+            if not isinstance(turn, dict):
+                raise InvalidRecord("Cada turno debe ser un objeto.")
+            if "position" in turn and turn["position"] != index:
+                raise InvalidRecord(
+                    "La posición del turno debe coincidir con su orden en la lista."
+                )
+            author = turn.get("author")
+            if author not in ("assistant", "user"):
+                raise InvalidRecord("El autor del turno debe ser 'assistant' o 'user'.")
+            content = turn.get("content", turn.get("text"))
+            if not isinstance(content, str):
+                raise InvalidRecord("El turno necesita un texto.")
+            model = turn.get("model")
+            if model is not None and not isinstance(model, str):
+                raise InvalidRecord("El modelo del turno debe ser texto o nulo.")
+            ms = turn.get("ms")
+            if ms is not None:
+                ms = _non_negative_int(ms, "ms")
+            created_at = _timestamp(turn.get("created_at"))
+            conn.execute(
+                "INSERT INTO turns (session_id, position, author, content, model, ms, "
+                "created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (session_id, index, author, content, model, ms, created_at),
+            )
+
+    def save_session(self, data: dict, expected_version=None) -> dict:
+        """Crea o actualiza una sesión y, si trae ``turns``/``lines``, todo en una transacción."""
+        try:
+            with self._write() as conn:
+                return self._save_session(conn, data, expected_version)
+        except sqlite3.IntegrityError as exc:
+            raise InvalidRecord(str(exc)) from exc
+
+    def get_session(self, session_id: str):
+        with self._read() as conn:
+            row = self._session_row(conn, session_id)
+            return self._session_out(conn, row) if row is not None else None
+
+    def list_sessions(self, status=None) -> list[dict]:
+        with self._read() as conn:
+            if status is None:
+                rows = conn.execute(
+                    "SELECT * FROM sessions ORDER BY updated_at DESC, id ASC"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM sessions WHERE status = ? "
+                    "ORDER BY updated_at DESC, id ASC",
+                    (status,),
+                ).fetchall()
+            return [self._session_out(conn, row) for row in rows]
+
+    def delete_session(self, session_id: str) -> bool:
+        with self._write() as conn:
+            cursor = conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+            return cursor.rowcount > 0
+
+    # --- preferencias ------------------------------------------------------
+
+    @staticmethod
+    def _preferences_row(conn):
+        return conn.execute("SELECT * FROM preferences WHERE id = 1").fetchone()
+
+    @staticmethod
+    def _preferences_data(row) -> dict:
+        if row is None:
+            return {}
+        try:
+            data = json.loads(row["data"])
+        except (TypeError, json.JSONDecodeError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _save_preferences(self, conn, values: dict, expected_version=None) -> dict:
+        if not isinstance(values, dict):
+            raise InvalidRecord("Las preferencias deben ser un objeto.")
+        try:
+            encoded = json.dumps(values, ensure_ascii=False, sort_keys=True)
+        except (TypeError, ValueError) as exc:
+            raise InvalidRecord("Las preferencias deben poder guardarse como JSON.") from exc
+        existing = self._preferences_row(conn)
+        updated_at = now_ms()
+        if existing is None:
+            if expected_version is not None and int(expected_version) != 0:
+                raise VersionConflict("preferences", "1", expected_version, None)
+            conn.execute(
+                "INSERT INTO preferences (id, data, updated_at, version) VALUES (1, ?, ?, 1)",
+                (encoded, updated_at),
+            )
+            return {"status": "created", "version": 1}
+        current = existing["version"]
+        if expected_version is not None and int(expected_version) != current:
+            raise VersionConflict("preferences", "1", expected_version, current)
+        conn.execute(
+            "UPDATE preferences SET data = ?, updated_at = ?, version = ? WHERE id = 1",
+            (encoded, updated_at, current + 1),
+        )
+        return {"status": "updated", "version": current + 1}
+
+    def save_preferences(self, values: dict, expected_version=None) -> dict:
+        with self._write() as conn:
+            return self._save_preferences(conn, values, expected_version)
+
+    def load_preferences(self) -> dict:
+        with self._read() as conn:
+            return self._preferences_data(self._preferences_row(conn))
+
+    def preferences_version(self) -> int:
+        with self._read() as conn:
+            row = self._preferences_row(conn)
+            return row["version"] if row is not None else 0
+
+    # --- tarjetas ----------------------------------------------------------
+
+    @staticmethod
+    def _card_row(conn, card_id):
+        return conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()
+
+    def _save_card(self, conn, data: dict, expected_version=None) -> dict:
+        if not isinstance(data, dict):
+            raise InvalidRecord("La tarjeta debe ser un objeto.")
+        card_id = data.get("id")
+        if card_id is None:
+            card_id = uuid.uuid4().hex
+        card_id = _identifier(card_id, "id")
+        existing = self._card_row(conn, card_id)
+        if existing is None:
+            if expected_version is not None and int(expected_version) != 0:
+                raise VersionConflict("card", card_id, expected_version, None)
+            created_at = _timestamp(data.get("created_at"))
+            phrase = _text(data.get("phrase"), "phrase")
+            if not phrase.strip():
+                raise InvalidRecord("La tarjeta necesita una expresión.")
+            values = {
+                "id": card_id,
+                "phrase": phrase,
+                "cue": _text(data.get("cue"), "cue"),
+                "level": _non_negative_int(data.get("level"), "level"),
+                "uses": _non_negative_int(data.get("uses"), "uses"),
+                "due": _timestamp(data.get("due")),
+                "created_at": created_at,
+                "updated_at": _timestamp(data.get("updated_at"), created_at),
+                "version": 1,
+            }
+            conn.execute(
+                "INSERT INTO cards (id, phrase, cue, level, uses, due, created_at, "
+                "updated_at, version) VALUES (:id, :phrase, :cue, :level, :uses, :due, "
+                ":created_at, :updated_at, :version)",
+                values,
+            )
+            return {"id": card_id, "status": "created", "version": 1}
+        current = existing["version"]
+        if expected_version is not None and int(expected_version) != current:
+            raise VersionConflict("card", card_id, expected_version, current)
+        phrase = _text(data.get("phrase", existing["phrase"]), "phrase")
+        if not phrase.strip():
+            raise InvalidRecord("La tarjeta necesita una expresión.")
+        values = {
+            "id": card_id,
+            "phrase": phrase,
+            "cue": _text(data.get("cue", existing["cue"]), "cue"),
+            "level": _non_negative_int(
+                data.get("level", existing["level"]), "level", existing["level"]
+            ),
+            "uses": _non_negative_int(
+                data.get("uses", existing["uses"]), "uses", existing["uses"]
+            ),
+            "due": _timestamp(data.get("due", existing["due"])),
+            "updated_at": _timestamp(data.get("updated_at")),
+            "version": current + 1,
+        }
+        conn.execute(
+            "UPDATE cards SET phrase=:phrase, cue=:cue, level=:level, uses=:uses, "
+            "due=:due, updated_at=:updated_at, version=:version "
+            "WHERE id=:id AND version=:current",
+            {**values, "current": current},
+        )
+        return {"id": card_id, "status": "updated", "version": current + 1}
+
+    def save_card(self, data: dict, expected_version=None) -> dict:
+        try:
+            with self._write() as conn:
+                return self._save_card(conn, data, expected_version)
+        except sqlite3.IntegrityError as exc:
+            raise InvalidRecord(str(exc)) from exc
+
+    def get_card(self, card_id: str):
+        with self._read() as conn:
+            row = self._card_row(conn, card_id)
+            return dict(row) if row is not None else None
+
+    def list_cards(self) -> list[dict]:
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT * FROM cards ORDER BY due ASC, created_at ASC, id ASC"
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def delete_card(self, card_id: str) -> bool:
+        with self._write() as conn:
+            cursor = conn.execute("DELETE FROM cards WHERE id = ?", (card_id,))
+            return cursor.rowcount > 0
+
+    # --- revisiones --------------------------------------------------------
+
+    @staticmethod
+    def _review_row(conn, review_id):
+        return conn.execute("SELECT * FROM reviews WHERE id = ?", (review_id,)).fetchone()
+
+    def _save_review(self, conn, data: dict, expected_version=None) -> dict:
+        if not isinstance(data, dict):
+            raise InvalidRecord("La revisión debe ser un objeto.")
+        review_id = data.get("id")
+        if review_id is None:
+            review_id = uuid.uuid4().hex
+        review_id = _identifier(review_id, "id")
+        existing = self._review_row(conn, review_id)
+
+        turns_count = data.get("turns_count")
+        if turns_count is None and isinstance(data.get("turns"), int):
+            turns_count = data.get("turns")
+
+        if existing is None:
+            if expected_version is not None and int(expected_version) != 0:
+                raise VersionConflict("review", review_id, expected_version, None)
+            session_id = data.get("session_id")
+            if session_id is None:
+                raise InvalidRecord("La revisión necesita el id de su sesión.")
+            session_id = _identifier(session_id, "session_id")
+            items = data.get("items", [])
+            if not isinstance(items, list):
+                raise InvalidRecord("Los items de la revisión deben ser una lista.")
+            created_at = _timestamp(data.get("created_at"))
+            values = {
+                "id": review_id,
+                "session_id": session_id,
+                "status": _text(data.get("status"), "status", "pending"),
+                "goal": _text(data.get("goal"), "goal"),
+                "kind": _text(data.get("kind"), "kind"),
+                "title": _text(data.get("title"), "title"),
+                "model": _optional_text(data.get("model"), "model"),
+                "turns_count": _non_negative_int(turns_count, "turns_count"),
+                "aids": _non_negative_int(data.get("aids"), "aids"),
+                "strength": _text(data.get("strength"), "strength"),
+                "focus": _text(data.get("focus"), "focus"),
+                "next": _text(data.get("next"), "next"),
+                "items": json.dumps(items, ensure_ascii=False),
+                "error_code": _optional_text(data.get("error_code"), "error_code"),
+                "error_detail": _optional_text(data.get("error_detail"), "error_detail"),
+                "created_at": created_at,
+                "updated_at": _timestamp(data.get("updated_at"), created_at),
+                "version": 1,
+            }
+            conn.execute(
+                "INSERT INTO reviews (id, session_id, status, goal, kind, title, model, "
+                "turns_count, aids, strength, focus, next, items, error_code, error_detail, "
+                "created_at, updated_at, version) VALUES (:id, :session_id, :status, :goal, "
+                ":kind, :title, :model, :turns_count, :aids, :strength, :focus, :next, "
+                ":items, :error_code, :error_detail, :created_at, :updated_at, :version)",
+                values,
+            )
+            return {"id": review_id, "status": "created", "version": 1}
+
+        current = existing["version"]
+        if expected_version is not None and int(expected_version) != current:
+            raise VersionConflict("review", review_id, expected_version, current)
+        existing_items = json.loads(existing["items"]) if existing["items"] else []
+        items = data.get("items", existing_items)
+        if not isinstance(items, list):
+            raise InvalidRecord("Los items de la revisión deben ser una lista.")
+        values = {
+            "id": review_id,
+            "status": _text(data.get("status", existing["status"]), "status"),
+            "goal": _text(data.get("goal", existing["goal"]), "goal"),
+            "kind": _text(data.get("kind", existing["kind"]), "kind"),
+            "title": _text(data.get("title", existing["title"]), "title"),
+            "model": _optional_text(
+                data["model"] if "model" in data else existing["model"], "model"
+            ),
+            "turns_count": _non_negative_int(
+                turns_count if turns_count is not None else existing["turns_count"],
+                "turns_count",
+                existing["turns_count"],
+            ),
+            "aids": _non_negative_int(
+                data.get("aids", existing["aids"]), "aids", existing["aids"]
+            ),
+            "strength": _text(data.get("strength", existing["strength"]), "strength"),
+            "focus": _text(data.get("focus", existing["focus"]), "focus"),
+            "next": _text(data.get("next", existing["next"]), "next"),
+            "items": json.dumps(items, ensure_ascii=False),
+            "error_code": _optional_text(
+                data["error_code"] if "error_code" in data else existing["error_code"],
+                "error_code",
+            ),
+            "error_detail": _optional_text(
+                data["error_detail"] if "error_detail" in data else existing["error_detail"],
+                "error_detail",
+            ),
+            "updated_at": _timestamp(data.get("updated_at")),
+            "version": current + 1,
+        }
+        conn.execute(
+            "UPDATE reviews SET status=:status, goal=:goal, kind=:kind, title=:title, "
+            "model=:model, turns_count=:turns_count, aids=:aids, strength=:strength, "
+            "focus=:focus, next=:next, items=:items, error_code=:error_code, "
+            "error_detail=:error_detail, updated_at=:updated_at, version=:version "
+            "WHERE id=:id AND version=:current",
+            {**values, "current": current},
+        )
+        return {"id": review_id, "status": "updated", "version": current + 1}
+
+    def save_review(self, data: dict, expected_version=None) -> dict:
+        try:
+            with self._write() as conn:
+                return self._save_review(conn, data, expected_version)
+        except sqlite3.IntegrityError as exc:
+            raise InvalidRecord(str(exc)) from exc
+
+    def _review_out(self, conn, row) -> dict:
+        item = dict(row)
+        try:
+            item["items"] = json.loads(item["items"]) if item["items"] else []
+        except (TypeError, json.JSONDecodeError):
+            item["items"] = []
+        turns = conn.execute(
+            "SELECT content FROM turns WHERE session_id = ? ORDER BY position ASC",
+            (item["session_id"],),
+        ).fetchall()
+        item["dialogue"] = [turn["content"] for turn in turns]
+        job = conn.execute(
+            "SELECT * FROM jobs WHERE review_id = ? "
+            "ORDER BY attempt DESC, updated_at DESC, id DESC LIMIT 1",
+            (item["id"],),
+        ).fetchone()
+        item["job"] = dict(job) if job is not None else None
+        return item
+
+    def get_review(self, review_id: str):
+        with self._read() as conn:
+            row = self._review_row(conn, review_id)
+            return self._review_out(conn, row) if row is not None else None
+
+    def list_reviews(self, status=None) -> list[dict]:
+        with self._read() as conn:
+            if status is None:
+                rows = conn.execute(
+                    "SELECT * FROM reviews ORDER BY updated_at DESC, created_at DESC, id DESC"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM reviews WHERE status = ? "
+                    "ORDER BY updated_at DESC, created_at DESC, id DESC",
+                    (status,),
+                ).fetchall()
+            return [self._review_out(conn, row) for row in rows]
+
+    def delete_review(self, review_id: str) -> bool:
+        with self._write() as conn:
+            cursor = conn.execute("DELETE FROM reviews WHERE id = ?", (review_id,))
+            return cursor.rowcount > 0
+
+    # --- trabajos de análisis ---------------------------------------------
+
+    @staticmethod
+    def _job_row(conn, job_id):
+        return conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+
+    def _save_job(self, conn, data: dict, expected_version=None) -> dict:
+        if not isinstance(data, dict):
+            raise InvalidRecord("El trabajo debe ser un objeto.")
+        job_id = data.get("id")
+        if job_id is None:
+            job_id = uuid.uuid4().hex
+        job_id = _identifier(job_id, "id")
+        existing = self._job_row(conn, job_id)
+
+        if existing is None:
+            if expected_version is not None and int(expected_version) != 0:
+                raise VersionConflict("job", job_id, expected_version, None)
+            review_id = data.get("review_id")
+            session_id = data.get("session_id")
+            if review_id is None or session_id is None:
+                raise InvalidRecord("El trabajo necesita review_id y session_id.")
+            review_id = _identifier(review_id, "review_id")
+            session_id = _identifier(session_id, "session_id")
+            if job_id == session_id:
+                raise InvalidRecord(
+                    "El id del intento de análisis no puede coincidir con el de la sesión."
+                )
+            created_at = _timestamp(data.get("created_at"))
+            values = {
+                "id": job_id,
+                "review_id": review_id,
+                "session_id": session_id,
+                "attempt": _non_negative_int(data.get("attempt"), "attempt", 1) or 1,
+                "kind": _text(data.get("kind"), "kind", "review"),
+                "state": _text(data.get("state"), "state", "queued"),
+                "model": _optional_text(data.get("model"), "model"),
+                "error_code": _optional_text(data.get("error_code"), "error_code"),
+                "error_detail": _optional_text(data.get("error_detail"), "error_detail"),
+                "created_at": created_at,
+                "updated_at": _timestamp(data.get("updated_at"), created_at),
+                "started_at": _optional_timestamp(data.get("started_at")),
+                "finished_at": _optional_timestamp(data.get("finished_at")),
+                "version": 1,
+            }
+            conn.execute(
+                "INSERT INTO jobs (id, review_id, session_id, attempt, kind, state, "
+                "model, error_code, error_detail, created_at, updated_at, started_at, "
+                "finished_at, version) VALUES (:id, :review_id, :session_id, :attempt, "
+                ":kind, :state, :model, :error_code, :error_detail, :created_at, "
+                ":updated_at, :started_at, :finished_at, :version)",
+                values,
+            )
+            return {"id": job_id, "status": "created", "version": 1}
+
+        current = existing["version"]
+        if expected_version is not None and int(expected_version) != current:
+            raise VersionConflict("job", job_id, expected_version, current)
+        if existing["id"] == (data.get("session_id", existing["session_id"])):
+            raise InvalidRecord(
+                "El id del intento de análisis no puede coincidir con el de la sesión."
+            )
+        values = {
+            "id": job_id,
+            "attempt": _non_negative_int(
+                data.get("attempt", existing["attempt"]), "attempt", existing["attempt"]
+            ) or existing["attempt"],
+            "kind": _text(data.get("kind", existing["kind"]), "kind"),
+            "state": _text(data.get("state", existing["state"]), "state"),
+            "model": _optional_text(
+                data["model"] if "model" in data else existing["model"], "model"
+            ),
+            "error_code": _optional_text(
+                data["error_code"] if "error_code" in data else existing["error_code"],
+                "error_code",
+            ),
+            "error_detail": _optional_text(
+                data["error_detail"] if "error_detail" in data else existing["error_detail"],
+                "error_detail",
+            ),
+            "updated_at": _timestamp(data.get("updated_at")),
+            "started_at": _optional_timestamp(
+                data["started_at"] if "started_at" in data else existing["started_at"]
+            ),
+            "finished_at": _optional_timestamp(
+                data["finished_at"] if "finished_at" in data else existing["finished_at"]
+            ),
+            "version": current + 1,
+        }
+        conn.execute(
+            "UPDATE jobs SET attempt=:attempt, kind=:kind, state=:state, model=:model, "
+            "error_code=:error_code, error_detail=:error_detail, "
+            "updated_at=:updated_at, started_at=:started_at, "
+            "finished_at=:finished_at, version=:version "
+            "WHERE id=:id AND version=:current",
+            {**values, "current": current},
+        )
+        return {"id": job_id, "status": "updated", "version": current + 1}
+
+    def save_job(self, data: dict, expected_version=None) -> dict:
+        try:
+            with self._write() as conn:
+                return self._save_job(conn, data, expected_version)
+        except sqlite3.IntegrityError as exc:
+            raise InvalidRecord(str(exc)) from exc
+
+    def get_job(self, job_id: str):
+        with self._read() as conn:
+            row = self._job_row(conn, job_id)
+            return dict(row) if row is not None else None
+
+    def list_jobs(self, review_id=None) -> list[dict]:
+        with self._read() as conn:
+            if review_id is None:
+                rows = conn.execute(
+                    "SELECT * FROM jobs ORDER BY created_at ASC, id ASC"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM jobs WHERE review_id = ? "
+                    "ORDER BY attempt ASC, created_at ASC, id ASC",
+                    (review_id,),
+                ).fetchall()
+            return [dict(row) for row in rows]
+
+    def delete_job(self, job_id: str) -> bool:
+        with self._write() as conn:
+            cursor = conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+            return cursor.rowcount > 0
+
+    # --- estado completo ---------------------------------------------------
+
+    def load_state(self) -> dict:
+        """Devuelve el estado que necesita el estudio para reabrirse."""
+        with self._read() as conn:
+            current_row = conn.execute(
+                "SELECT * FROM sessions WHERE status = 'open' "
+                "ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT 1"
+            ).fetchone()
+            current = self._session_out(conn, current_row) if current_row is not None else None
+            history_rows = conn.execute(
+                "SELECT * FROM reviews WHERE status = 'done' "
+                "ORDER BY updated_at DESC, created_at DESC, id DESC"
+            ).fetchall()
+            pending_rows = conn.execute(
+                "SELECT * FROM reviews WHERE status != 'done' "
+                "ORDER BY updated_at DESC, created_at DESC, id DESC"
+            ).fetchall()
+            cards = [
+                dict(row)
+                for row in conn.execute(
+                    "SELECT * FROM cards ORDER BY due ASC, created_at ASC, id ASC"
+                )
+            ]
+            return {
+                "current": current,
+                "history": [self._review_out(conn, row) for row in history_rows],
+                "cards": cards,
+                "preferences": self._preferences_data(self._preferences_row(conn)),
+                "pending": [self._review_out(conn, row) for row in pending_rows],
+            }
+
+    def save_state(self, state: dict, expected_versions=None) -> dict:
+        """Guarda un estado completo en una sola transacción.
+
+        Las claves ausentes no borran nada. Las claves presentes hacen upsert y los
+        turnos de una sesión se reemplazan solo si la sesión trae ``turns`` o ``lines``.
+        """
+        if not isinstance(state, dict):
+            raise InvalidRecord("El estado debe ser un objeto.")
+        expected = expected_versions or {}
+        session_expected = expected.get("sessions") or {}
+        review_expected = expected.get("reviews") or {}
+        job_expected = expected.get("jobs") or {}
+        card_expected = expected.get("cards") or {}
+        results = {
+            "current": None,
+            "sessions": [],
+            "cards": [],
+            "preferences": None,
+            "reviews": [],
+            "jobs": [],
+        }
+        try:
+            with self._write() as conn:
+                current = state.get("current")
+                if current is not None:
+                    if not isinstance(current, dict):
+                        raise InvalidRecord("La sesión abierta debe ser un objeto.")
+                    sid = current.get("id")
+                    expected_version = current.get(
+                        "expected_version",
+                        session_expected.get(sid) if sid in session_expected else None,
+                    )
+                    results["current"] = self._save_session(
+                        conn, current, expected_version
+                    )
+                for session in state.get("sessions") or []:
+                    if not isinstance(session, dict):
+                        raise InvalidRecord("Cada sesión debe ser un objeto.")
+                    sid = session.get("id")
+                    expected_version = session.get(
+                        "expected_version",
+                        session_expected.get(sid) if sid in session_expected else None,
+                    )
+                    results["sessions"].append(
+                        self._save_session(conn, session, expected_version)
+                    )
+
+                saved_reviews = []
+                for key in ("history", "pending"):
+                    for review in state.get(key) or []:
+                        if not isinstance(review, dict):
+                            raise InvalidRecord("Cada revisión debe ser un objeto.")
+                        rid = review.get("id")
+                        expected_version = review.get(
+                            "expected_version",
+                            review_expected.get(rid) if rid in review_expected else None,
+                        )
+                        saved = self._save_review(conn, review, expected_version)
+                        results["reviews"].append(saved)
+                        saved_reviews.append((review, saved))
+                for review, saved in saved_reviews:
+                    job = review.get("job")
+                    if job is None:
+                        continue
+                    if not isinstance(job, dict):
+                        raise InvalidRecord("El trabajo debe ser un objeto.")
+                    job_data = dict(job)
+                    job_data.setdefault("review_id", saved["id"])
+                    if "session_id" not in job_data and review.get("session_id") is not None:
+                        job_data["session_id"] = review["session_id"]
+                    jid = job_data.get("id")
+                    expected_version = job_data.get(
+                        "expected_version",
+                        job_expected.get(jid) if jid in job_expected else None,
+                    )
+                    results["jobs"].append(self._save_job(conn, job_data, expected_version))
+                for job in state.get("jobs") or []:
+                    if not isinstance(job, dict):
+                        raise InvalidRecord("El trabajo debe ser un objeto.")
+                    jid = job.get("id")
+                    expected_version = job.get(
+                        "expected_version",
+                        job_expected.get(jid) if jid in job_expected else None,
+                    )
+                    results["jobs"].append(self._save_job(conn, job, expected_version))
+
+                for card in state.get("cards") or []:
+                    if not isinstance(card, dict):
+                        raise InvalidRecord("La tarjeta debe ser un objeto.")
+                    cid = card.get("id")
+                    expected_version = card.get(
+                        "expected_version",
+                        card_expected.get(cid) if cid in card_expected else None,
+                    )
+                    results["cards"].append(self._save_card(conn, card, expected_version))
+
+                if state.get("preferences") is not None:
+                    results["preferences"] = self._save_preferences(
+                        conn,
+                        state["preferences"],
+                        expected.get("preferences"),
+                    )
+        except sqlite3.IntegrityError as exc:
+            raise InvalidRecord(str(exc)) from exc
+        return results
+
+
+def _optional_text(value, field: str):
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise InvalidRecord("El campo %s debe ser texto o nulo." % field)
+    return value
+
+
+def open_studio(path=None) -> StudioStore:
+    """Abre el almacén (o lo crea si el directorio está vacío)."""
+    store = StudioStore(path)
+    store.connection()
+    return store
