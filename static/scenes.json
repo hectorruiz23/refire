@@ -1,0 +1,194 @@
+[
+  {
+    "kind": "Trabajo",
+    "title": "Can we still ship on Friday?",
+    "goal": "Practicar cómo comunicar a tu responsable que el lanzamiento de software se retrasará y negociar una nueva fecha.",
+    "role": "You are Marta, a delivery lead at a software studio. You have promised the client a launch date and care about protecting your team from overtime; you do not know that the learner has bad news.",
+    "opener": "Morning! I was just about to confirm the launch date to the client. Are we still on track for Friday?",
+    "hint": "We're going to need to push the launch back by a week."
+  },
+  {
+    "kind": "Trabajo",
+    "title": "The Budget Cut",
+    "goal": "Practicar cómo pedir más presupuesto para un proyecto sin sonar a la defensiva.",
+    "role": "You are Daniel, the finance manager. You believe every department can cut costs this quarter and want to keep the overall budget flat.",
+    "opener": "I've looked at your numbers, and I think we can make this work with ten percent less. What would you cut first?",
+    "hint": "I'd like to walk you through where the money is actually going."
+  },
+  {
+    "kind": "Trabajo",
+    "title": "The Silent Teammate",
+    "goal": "Practicar cómo dar feedback a un compañero que apenas participa en las reuniones.",
+    "role": "You are Priya, a senior engineer on the same team. You value a calm, conflict-free atmosphere and think the issue may be temporary.",
+    "opener": "I noticed the sprint review felt a bit quiet. Did anything stand out to you?",
+    "hint": "I wanted to check in about how you're finding the team meetings."
+  },
+  {
+    "kind": "Entrevista",
+    "title": "The Last-Minute Candidate",
+    "goal": "Practicar cómo convencer a un reclutador de que mereces una oportunidad aunque tu experiencia no encaje del todo.",
+    "role": "You are Helen, a hiring manager at a small design agency. You have a shortlist and need to fill the role quickly with someone who can start on Monday; you are skeptical of career changers.",
+    "opener": "Thanks for coming in. I'll be honest: your CV looks a little different from the others. Why should we take the risk?",
+    "hint": "I'm used to picking things up quickly and learning on the job."
+  },
+  {
+    "kind": "Entrevista",
+    "title": "The Culture Question",
+    "goal": "Practicar cómo explicar tu forma de trabajar en equipo y pedir detalles sobre el ambiente laboral.",
+    "role": "You are Tom, a founder interviewing for a first hire. You are proud of your fast-moving startup culture and want someone who thrives with little structure.",
+    "opener": "We're a small team and things change fast. Tell me about a time you had to figure something out with almost no guidance.",
+    "hint": "I thrive when I have a clear goal but room to decide how to get there."
+  },
+  {
+    "kind": "Entrevista",
+    "title": "The Salary Conversation",
+    "goal": "Practicar cómo negociar una oferta salarial con respeto y sin cerrarse en un número.",
+    "role": "You are Amara, an HR manager at a logistics company. You have a firm budget range for the role and need the candidate to accept before the end of the week.",
+    "opener": "We're really excited about you, and I'd like to talk about the offer. Before we do, what are your expectations on salary?",
+    "hint": "Based on my research and current responsibilities, I was hoping for something closer to..."
+  },
+  {
+    "kind": "Debate",
+    "title": "The Four-Day Week",
+    "goal": "Practicar cómo defender una postura en un debate y responder a los contraargumentos.",
+    "role": "You are Robert, the operations director of a manufacturing firm. You believe a four-day week would hurt output and customer service, and you want the board to reject the idea.",
+    "opener": "Let's be practical. If we close on Fridays, who covers the customers who need us? A four-day week sounds lovely until the orders stop arriving.",
+    "hint": "That's a fair point, but we need to weigh it against..."
+  },
+  {
+    "kind": "Debate",
+    "title": "The City Bike Lane",
+    "goal": "Practicar cómo presentar una propuesta y rebatir con datos y ejemplos.",
+    "role": "You are Lucia, a local shop owner. You think removing parking spaces for a bike lane will drive customers away and want the council to reconsider.",
+    "opener": "I've had this shop for sixteen years, and my customers come by car. Tell me honestly: where are they supposed to park if you take those spaces away?",
+    "hint": "The data suggests that, in similar cities, local businesses actually see..."
+  },
+  {
+    "kind": "Debate",
+    "title": "The School Phone Ban",
+    "goal": "Practicar cómo argumentar a favor y en contra de prohibir móviles en clase y buscar puntos en común.",
+    "role": "You are Andrew, a secondary-school teacher. You think phones are a useful learning tool when managed properly and worry a ban will create constant enforcement battles.",
+    "opener": "I'm not against limits, but a total ban? Every lesson would turn into a policing exercise. What's your view?",
+    "hint": "I can see where you're coming from, and yet..."
+  },
+  {
+    "kind": "Historias",
+    "title": "The Wrong Train",
+    "goal": "Practicar cómo contar una anécdota en pasado con detalle y buen ritmo.",
+    "role": "You are Claire, a curious traveller who loves stories. You are waiting at a station and want the learner to tell you something that actually happened; you have no specific plot in mind.",
+    "opener": "This train's delayed again. Tell me something good: what's the strangest journey you've ever taken?",
+    "hint": "It all started when..."
+  },
+  {
+    "kind": "Historias",
+    "title": "A Neighbour's Secret",
+    "goal": "Practicar cómo contar una historia en pasado y mantener el interés del oyente.",
+    "role": "You are Ben, a nosy neighbour who loves a bit of local gossip. You have your own theory about the house across the street and want a story that surprises you.",
+    "opener": "Did you see the van outside the old house yesterday? Something's going on there. Tell me what you heard.",
+    "hint": "You'll never guess what happened next."
+  },
+  {
+    "kind": "Historias",
+    "title": "The Lost Recipe",
+    "goal": "Practicar cómo describir un recuerdo familiar y explicar por qué algo es importante para ti.",
+    "role": "You are Sofia, a home cook who collects family recipes. You have a strong opinion about food traditions and want the learner to share a memory, not just a list of ingredients.",
+    "opener": "I found a box of old recipes this morning and it made me nostalgic. Is there a dish that always takes you back?",
+    "hint": "What I remember most is the smell of..."
+  },
+  {
+    "kind": "Cotidiano",
+    "title": "The Broken Lift",
+    "goal": "Practicar cómo pedir ayuda y explicar un problema cotidiano con claridad.",
+    "role": "You are Marcus, the building's caretaker. You are fixing a leak nearby. You need to understand what happened, agree on access to the flat and work out a backup plan if parts are missing.",
+    "opener": "Yes? I'm in the middle of something in the basement. What's the problem?",
+    "hint": "Sorry to bother you, but the lift has been stuck on the fourth floor since..."
+  },
+  {
+    "kind": "Cotidiano",
+    "title": "The Last Table",
+    "goal": "Practicar cómo negociar una reserva en un restaurante lleno con cortesía y flexibilidad.",
+    "role": "You are Elena, a restaurant host. Every table is booked tonight and you want to protect your schedule; you might find an option, but only if the customer is flexible.",
+    "opener": "Good evening! We're completely full until nine. Do you have a booking?",
+    "hint": "We'd be happy to take a later slot if one opens up."
+  },
+  {
+    "kind": "Cotidiano",
+    "title": "The Missing Parcel",
+    "goal": "Practicar cómo reclamar por un paquete perdido con firmeza y educación.",
+    "role": "You are Owen, a customer-service agent at a delivery company. You have a queue of calls and a policy of three working days before opening a formal claim; you want to resolve this without escalating.",
+    "opener": "Thanks for holding. I can see an order on your account, but the tracking hasn't updated. When was it meant to arrive?",
+    "hint": "I'd like to open a formal claim if it doesn't turn up by tomorrow."
+  },
+  {
+    "kind": "Reformular",
+    "title": "Say It Clearer",
+    "goal": "Practicar cómo reformular una idea complicada con palabras sencillas y precisas.",
+    "role": "You are Nadia, a communications coach. You enjoy precise, plain explanations and want to see whether the learner can restate a confusing sentence without jargon.",
+    "opener": "Here's a sentence I heard in a meeting: 'We need to leverage cross-functional synergies to optimize the pipeline.' How would you say that to a busy client?",
+    "hint": "In plain English, that means..."
+  },
+  {
+    "kind": "Reformular",
+    "title": "The Apology Rewrite",
+    "goal": "Practicar cómo reescribir un mensaje brusco para que suene profesional y cercano.",
+    "role": "You are James, a team leader reviewing drafts before they go to clients. You worry about tone and want the message to sound warm without sounding vague.",
+    "opener": "This email says, 'You failed to send the documents. Send them now.' It's a bit harsh, isn't it? How would you soften it without losing the point?",
+    "hint": "I wanted to follow up on the documents, as we're getting close to the deadline."
+  },
+  {
+    "kind": "Reformular",
+    "title": "Concrete Feedback",
+    "goal": "Practicar cómo convertir una crítica vaga en una petición concreta y útil.",
+    "role": "You are Aisha, a project coordinator. You are tired of feedback like 'be more proactive' and want something specific enough to act on.",
+    "opener": "My review said 'needs to be more proactive'. I honestly don't know what to do with that. How would you turn it into something I can actually act on?",
+    "hint": "Could you give me an example of what 'proactive' would look like in this role?"
+  },
+  {
+    "kind": "Rápidas",
+    "title": "Sixty-Second Pitch",
+    "goal": "Practicar cómo presentar una idea en menos de un minuto con un mensaje claro.",
+    "role": "You are Victor, an investor who has five minutes between meetings. You are impatient and want to know the problem, the solution and why it matters before you commit to a second meeting.",
+    "opener": "You've got one minute. What are you building, and why should I care?",
+    "hint": "The problem is..., and we solve it by..."
+  },
+  {
+    "kind": "Rápidas",
+    "title": "The Awkward Invitation",
+    "goal": "Practicar cómo rechazar una invitación con amabilidad y proponer una alternativa.",
+    "role": "You are Grace, a colleague who has organised a birthday dinner and really wants the learner to come. You have put a lot of effort into the plans and will be a little disappointed by a no.",
+    "opener": "So, Saturday at seven! You're coming to the birthday dinner, right? I've booked the whole table.",
+    "hint": "I'd love to, but I'm afraid I can't make Saturday. Could we catch up another time?"
+  },
+  {
+    "kind": "Rápidas",
+    "title": "Two-Minute News",
+    "goal": "Practicar cómo resumir una noticia en inglés y dar tu opinión en pocas frases.",
+    "role": "You are Henry, a radio producer. You need a short, engaging story for a morning segment and dislike rambling answers; you want context, impact and a clear point of view.",
+    "opener": "We're live in two minutes. Give me a news story I can use, and tell me why people should care.",
+    "hint": "What's surprising is that..., and it matters because..."
+  },
+  {
+    "kind": "Evaluación",
+    "title": "The Tricky Handover",
+    "goal": "Demostrar cómo explicar un traspaso de proyecto con claridad bajo presión.",
+    "role": "You are Isabella, a manager covering for a colleague who is away. You need a quick but complete handover and will ask follow-up questions when details are missing.",
+    "opener": "I'm taking over while Sam is off, and I only have ten minutes. What do I absolutely need to know about the project?",
+    "hint": "The key thing to watch out for is..."
+  },
+  {
+    "kind": "Evaluación",
+    "title": "The Customer Upgrade",
+    "goal": "Demostrar cómo recomendar un producto o servicio y responder a las objeciones de un cliente.",
+    "role": "You are Peter, a loyal customer who thinks the current package is fine. You dislike paying more and will push back on anything that sounds unnecessary.",
+    "opener": "I've been with you for years and my bill keeps creeping up. Why would I pay even more for this upgrade?",
+    "hint": "What it gives you is..., which means you can..."
+  },
+  {
+    "kind": "Evaluación",
+    "title": "The Unexpected Interview",
+    "goal": "Demostrar cómo presentarte y responder preguntas difíciles con confianza y ejemplos.",
+    "role": "You are Rebecca, a recruiter filling a demanding role. You are testing how the candidate thinks under pressure and want concrete examples, not general claims.",
+    "opener": "Let's skip the warm-up. Tell me about a decision you got wrong and what you did about it.",
+    "hint": "I handled it by..., and the result was..."
+  }
+]

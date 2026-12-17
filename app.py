@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from lib import (  # noqa: E402
-    agent, audio, config, session, shadow, shadow_youtube, srs, talk, text, vault,
+    agent, audio, coach, config, reviews, session, shadow, shadow_youtube, srs, talk, text, vault,
 )
 
 MAX_BODY = 4 * 1024 * 1024
@@ -153,6 +153,20 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = unquote(urlparse(self.path).path)
         try:
+            if re.fullmatch(r"/api/coach/reviews/[a-f0-9]{32}", path):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                try:
+                    for part in reviews.events(path.rsplit("/", 1)[1]):
+                        self.wfile.write(part)
+                        self.wfile.flush()
+                except ConnectionError:
+                    pass
+                return
             if path == "/api/state":
                 return self._json(200, session.state())
             if path == "/api/drills":
@@ -225,6 +239,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._talk_events()
             if path.startswith("/api/"):
                 return self._error(404, "not_found", path)
+            if path == "/" and "mock" not in parse_qs(urlparse(self.path).query):
+                return self._static("/studio.html")
             return self._static(path)
         except ApiError as exc:
             return self._error(exc.status, exc.code, exc.detail, **exc.extra)
@@ -242,6 +258,22 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = unquote(urlparse(self.path).path)
         try:
+            if path.startswith("/api/coach/"):
+                if self.headers.get("X-Refire") != "studio":
+                    self.close_connection = True
+                    raise ApiError(403, "studio_required", "Abre Refire para practicar.")
+                action = path.removeprefix("/api/coach/")
+                try:
+                    if action == "reviews":
+                        key = reviews.submit(self._json_body())
+                        return self._json(202, {"ok": True, "id": key})
+                    if action == "listen":
+                        result = coach.audio(raw=self._read_body())
+                    else:
+                        result = coach.handle(action, self._json_body())
+                except coach.Problem as exc:
+                    raise ApiError(exc.status, exc.code, str(exc)) from exc
+                return self._json(200, {"ok": True, **result})
             if path == "/api/talk/start":
                 return self._talk_start()
             if path == "/api/talk/turn":

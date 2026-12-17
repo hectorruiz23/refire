@@ -1,12 +1,50 @@
 # Refire
 
-App local para practicar inglés hablado: lanza un role-play por voz en ChatGPT, recoge el informe
-del *wrap up*, lo guarda en una nota tipo Obsidian y genera drills (escritos y hablados) sobre los
-errores reales de esa sesión.
+Aplicación local de inglés hablado para Python 3.12 o superior. El servidor usa solo la
+biblioteca estándar. La [licencia es MIT](LICENSE).
 
-El servidor es Python estándar, sin frameworks ni base de datos: `data/` y una nota en markdown.
-Licencia MIT, ver [`LICENSE`](LICENSE). Las reglas de código del proyecto están en
-[`AGENTS.md`](AGENTS.md).
+## Practicar con Sam
+
+Abre [Hoy](http://127.0.0.1:8770/) con el servidor en marcha. Elige una de las 24 escenas,
+pide una situación propia o habla con Sam. El personaje abre el diálogo. Pulsa Grabar, habla
+y pulsa de nuevo. También puedes escribir y pulsar Intro. Cada grabación admite hasta 90 s
+y 4 MiB. Activa la revisión previa en Preferencias para corregir la transcripción antes
+de enviarla. El reconocimiento está ajustado al inglés. Pide ayuda en español por escrito.
+
+Las conversaciones normales buscan unas 8–12 intervenciones tuyas. Puedes terminar
+antes o seguir hablando. Las rápidas y los repasos son más breves.
+
+Al terminar, compara tu frase con la sugerencia y guarda las expresiones útiles. Practica
+el mismo objetivo en una situación distinta. Mi inglés programa repasos según tu valoración
+a 1, 3, 7, 14 y 30 días. Si necesitas ayuda vuelve a proponer la expresión tras 10 minutos.
+El contador de usos busca coincidencias textuales en escenas sin ayuda. Progreso muestra
+las conversaciones y revisiones, sin asignar niveles oficiales.
+
+El navegador guarda los datos del profesor en localStorage, separados por dirección, puerto
+y perfil. Usa una pestaña a la vez. Desde Preferencias puedes exportarlos o borrarlos.
+La exportación contiene las conversaciones. El audio del profesor se procesa localmente
+y el texto se envía al proveedor configurado. El personaje recibe hasta 24 intervenciones
+y la revisión utiliza las últimas 40. Sam recibe también tus notas y objetivos recientes.
+
+En Preferencias puedes elegir para conversar entre GLM 5.3 Flash (predeterminado), DeepSeek V4.1 Flash o
+Muse Ember 1.1. El estudio se conecta directamente a OpenCode Go con OPENCODE_GO_API_KEY
+en el entorno o en `~/.config/refire/env`. Reinicia el servidor si cambias la clave.
+Sin clave se utiliza REFIRE_AGENT_CMD si está configurado. Un fallo de Go se muestra
+sin cambiar de proveedor. El tiempo junto a cada respuesta mide la petición completa
+al modelo y excluye el audio. El consumo depende de tu plan.
+
+Terminar guarda la conversación en el navegador y solicita el análisis en segundo plano
+con DeepSeek V4.1 Flash, también al reintentar una sesión anterior. Las revisiones requieren
+la clave de OpenCode Go y son independientes del modelo de conversación. Puedes empezar otra sesión de inmediato. Progreso
+recibe eventos del servidor y recupera el resultado al recargar. Los resultados permanecen
+disponibles en memoria durante una hora. Si el servidor se reinicia o la petición falla,
+puedes reintentar desde Progreso usando la conversación guardada.
+
+Para usar la voz local necesitas el entorno de audio descrito abajo. Si falla la síntesis
+se intenta utilizar una voz inglesa local del navegador.
+
+[Refire clásico](http://127.0.0.1:8770/index.html) conserva las sesiones con ChatGPT,
+el registro, los drills y el shadowing. Sus informes permanecen separados del profesor.
 
 ## Arrancar
 
