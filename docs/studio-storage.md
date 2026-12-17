@@ -36,6 +36,10 @@ Tablas:
   `(review_id, attempt)`). El `id` del trabajo es el id del intento de análisis y **no**
   puede coincidir con el `session_id`; reintentar una revisión crea otro trabajo con
   `attempt` siguiente sin cambiar ni el id de sesión ni el de la revisión.
+- `job_meta` (interna de RF-21): `job_id` FK con borrado en cascada, `fingerprint` y
+  `result_json`. Guarda la huella de la petición para detectar reenvíos y el resultado
+  original para recuperarlo desde SSE; no aparece en `load_state()` ni en la exportación.
+  Las bases anteriores a RF-21 la reciben al abrirse sin cambiar `SCHEMA_VERSION`.
 
 Todas las marcas de tiempo son enteros en **milisegundos** (`Date.now()`). Las fechas de
 creación no cambian al actualizar; `updated_at` se guarda tal cual si viene en el registro

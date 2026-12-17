@@ -117,6 +117,14 @@ MIGRATIONS = {
         )
         """,
         "CREATE INDEX idx_jobs_review ON jobs(review_id, attempt)",
+        # Metadatos internos de RF-21: no forman parte de load_state()/export().
+        """
+        CREATE TABLE job_meta (
+            job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+            fingerprint TEXT,
+            result_json TEXT
+        )
+        """,
     ),
 }
 
@@ -286,6 +294,12 @@ class StudioStore:
                 newest = max(newest, version)
             if newest:
                 conn.execute("PRAGMA user_version = %d" % newest)
+            # Bases creadas por RF-19/20 (versión 1 sin metadatos de revisión).
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS job_meta ("
+                "job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE, "
+                "fingerprint TEXT, result_json TEXT)"
+            )
 
     def schema_versions(self) -> list[int]:
         """Versiones de esquema aplicadas, en orden."""
@@ -783,6 +797,33 @@ class StudioStore:
     def _job_row(conn, job_id):
         return conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
 
+    @staticmethod
+    def _save_job_meta(conn, job_id, data: dict) -> None:
+        if "fingerprint" not in data and "result_json" not in data:
+            return
+        row = conn.execute(
+            "SELECT fingerprint, result_json FROM job_meta WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
+        fingerprint = (data["fingerprint"] if "fingerprint" in data
+                       else (row["fingerprint"] if row is not None else None))
+        result_json = (data["result_json"] if "result_json" in data
+                       else (row["result_json"] if row is not None else None))
+        if fingerprint is not None:
+            fingerprint = _text(fingerprint, "fingerprint")
+        if result_json is not None:
+            result_json = _text(result_json, "result_json")
+        if row is None:
+            conn.execute(
+                "INSERT INTO job_meta (job_id, fingerprint, result_json) VALUES (?, ?, ?)",
+                (job_id, fingerprint, result_json),
+            )
+        else:
+            conn.execute(
+                "UPDATE job_meta SET fingerprint = ?, result_json = ? WHERE job_id = ?",
+                (fingerprint, result_json, job_id),
+            )
+
     def _save_job(self, conn, data: dict, expected_version=None) -> dict:
         if not isinstance(data, dict):
             raise InvalidRecord("El trabajo debe ser un objeto.")
@@ -830,6 +871,7 @@ class StudioStore:
                 ":updated_at, :started_at, :finished_at, :version)",
                 values,
             )
+            self._save_job_meta(conn, job_id, data)
             return {"id": job_id, "status": "created", "version": 1}
 
         current = existing["version"]
@@ -874,6 +916,7 @@ class StudioStore:
             "WHERE id=:id AND version=:current",
             {**values, "current": current},
         )
+        self._save_job_meta(conn, job_id, data)
         return {"id": job_id, "status": "updated", "version": current + 1}
 
     def save_job(self, data: dict, expected_version=None) -> dict:
@@ -887,6 +930,47 @@ class StudioStore:
         with self._read() as conn:
             row = self._job_row(conn, job_id)
             return dict(row) if row is not None else None
+
+    def get_job_fingerprint(self, job_id: str):
+        """Huella guardada de la petición que creó el trabajo, o None."""
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT fingerprint FROM job_meta WHERE job_id = ?", (job_id,)
+            ).fetchone()
+            return row["fingerprint"] if row is not None else None
+
+    def set_job_fingerprint(self, job_id: str, fingerprint: str) -> bool:
+        fingerprint = _text(fingerprint, "fingerprint")
+        with self._write() as conn:
+            if self._job_row(conn, job_id) is None:
+                return False
+            row = conn.execute(
+                "SELECT job_id FROM job_meta WHERE job_id = ?", (job_id,)
+            ).fetchone()
+            if row is None:
+                conn.execute(
+                    "INSERT INTO job_meta (job_id, fingerprint) VALUES (?, ?)",
+                    (job_id, fingerprint),
+                )
+            else:
+                conn.execute(
+                    "UPDATE job_meta SET fingerprint = ? WHERE job_id = ?",
+                    (fingerprint, job_id),
+                )
+            return True
+
+    def get_job_result(self, job_id: str):
+        """Resultado original guardado para un trabajo terminado, o None."""
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT result_json FROM job_meta WHERE job_id = ?", (job_id,)
+            ).fetchone()
+        if row is None or row["result_json"] is None:
+            return None
+        try:
+            return json.loads(row["result_json"])
+        except (TypeError, json.JSONDecodeError):
+            return None
 
     def list_jobs(self, review_id=None) -> list[dict]:
         with self._read() as conn:
@@ -910,6 +994,7 @@ class StudioStore:
     def clear_state(self) -> None:
         """Vacía todas las tablas del estudio en una sola transacción."""
         with self._write() as conn:
+            conn.execute("DELETE FROM job_meta")
             conn.execute("DELETE FROM jobs")
             conn.execute("DELETE FROM reviews")
             conn.execute("DELETE FROM turns")

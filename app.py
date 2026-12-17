@@ -829,6 +829,7 @@ def main(argv=None) -> int:
         print("clave cargada: %s" % nombre, flush=True)
     host, port = config.host(), config.port()
     config.data_dir()  # asegura data/
+    reviews.recover()  # reanuda lo que nunca empezó e interrumpe lo que quedó a medias
     httpd = Server((host, port), Handler)
     print("Refire en http://%s:%d  (agente: %s)" % (host, port, agent.agent_mode()),
           flush=True)
