@@ -11,7 +11,7 @@ import json
 import time
 from collections import OrderedDict
 
-from . import evidence, observations, recurrence, store
+from . import evidence, observations, progress, recurrence, store
 
 MAX_TEXT = 4000
 MAX_LONG_TEXT = 10000
@@ -1121,6 +1121,12 @@ def state_payload(store_obj) -> dict:
     recurring = recurrence.build(
         store_obj.list_reviews(status="done"), store_obj.list_sessions()
     )
+    evolution = progress.build(
+        store_obj.list_reviews(status="done"),
+        store_obj.list_sessions(),
+        cards=store_obj.list_cards(),
+        evidence=store_obj.list_evidence(),
+    )
     versions = {
         "sessions": {row["id"]: row["version"] for row in store_obj.list_sessions()},
         "reviews": {row["id"]: row["version"] for row in store_obj.list_reviews()},
@@ -1129,7 +1135,8 @@ def state_payload(store_obj) -> dict:
         "evidence": {row["id"]: row["version"] for row in store_obj.list_evidence()},
         "preferences": store_obj.preferences_version(),
     }
-    return {"state": state, "versions": versions, "recurring": recurring}
+    return {"state": state, "versions": versions, "recurring": recurring,
+            "progress": evolution, "evolution": evolution}
 
 
 def _incoming_sessions(state):
@@ -1792,6 +1799,8 @@ def evidence_payload(store_obj) -> dict:
     doc["evidence"] = state.get("evidence", [])
     doc["recovery_profile"] = state.get("evidence_summary", {})
     doc["recurring"] = payload.get("recurring", {})
+    doc["progress"] = payload.get("progress", {})
+    doc["evolution"] = payload.get("progress", {})
     return doc
 
 
@@ -1825,6 +1834,32 @@ def recurrence_payload(store_obj, *, window=None, min_sample=None, family=None,
         )
     except ValueError as exc:
         raise InvalidQuery(str(exc)) from exc
+
+
+def progress_payload(store_obj, *, period=None, modality=None, window=None,
+                     min_sample=None, from_date=None, to_date=None) -> dict:
+    """Consulta de evolución del alumno con ejemplos y fuentes comparables (RF-26)."""
+    try:
+        return progress.build(
+            store_obj.list_reviews(status="done"),
+            store_obj.list_sessions(),
+            cards=store_obj.list_cards(),
+            evidence=store_obj.list_evidence(),
+            period=period,
+            modality=modality,
+            window=window if window is not None else progress.DEFAULT_WINDOW,
+            min_sample=(
+                min_sample if min_sample is not None else progress.DEFAULT_MIN_SAMPLE
+            ),
+            from_date=from_date,
+            to_date=to_date,
+        )
+    except ValueError as exc:
+        raise InvalidQuery(str(exc)) from exc
+
+
+# Alias pedido por el nombre del encargo («evolución»).
+evolution_payload = progress_payload
 
 
 def card_evidence_payload(store_obj, card_id=None) -> dict:

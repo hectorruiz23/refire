@@ -310,3 +310,57 @@ deshacer una observación cambia los recuentos sin recargar ni reprocesar nada.
   sesión y fechadas. Cada cita enlaza a `#progress?session=…&turn=…&back=…` para
   resaltar el turno de origen; Progreso ofrece «Volver al mismo filtro» restaurando el
   hash exacto del patrón y familia seleccionados.
+
+## Evolución con ejemplos (RF-26)
+
+`lib/progress.py` construye la lectura de Progreso a partir de sesiones cerradas,
+revisiones `done`, observaciones vigentes, evidencias de recuperación de `Mi inglés` y
+mediciones locales del habla. No añade tablas ni estado propio: se recalcula en cada
+lectura, de modo que descartar o deshacer una cita actualiza las dimensiones afectadas
+sin reprocesar nada.
+
+- **Dimensiones** (`dimensions` es una lista con `key`, `label`, `description`; también
+  están en `by_dimension` y en las claves raíz `repertoire`, `precision`, `interaction`,
+  `coherence`, `fluency`):
+  - `repertoire`: expresiones distintas con evidencia confirmada en `Mi inglés` y frases
+    anotadas en observaciones vigentes; denominador = sesiones con muestra.
+  - `precision`: errores confirmados con cita válida y decisión abierta o aceptada;
+    denominador = palabras de los turnos del alumno, tasa por 100 palabras. Las
+    sugerencias de estilo se informan aparte y no suman.
+  - `interaction`: turnos del alumno; denominador = sesiones para turnos/sesión, y
+    `learner_turns` para palabras por turno y preguntas. Solo mira turnos `user`.
+  - `coherence`: observaciones de patrón discursivo/coherencia; denominador = palabras
+    del alumno, tasa por 100 palabras, más marcadores léxicos observados con su propio
+    denominador.
+  - `fluency`: solo mediciones acústicas válidas de turnos grabados del alumno
+    (`speech_measurements`, contrato de RF-34/M8B). Expone `word_count`,
+    `words_per_minute` con denominador `useful_duration_s`, `articulation_rate` con
+    denominador `speech_duration_s`, pausas y segmentos. Sin audio `abstain = true`,
+    `audio_available = false`, tasas `null` y `insufficient_data = true`; una práctica
+    escrita nunca crea muestra acústica. `m8b` documenta la fuente disponible sin que
+    ninguna otra dimensión dependa de ella.
+- **Comparación equivalente**: cada dimensión indica `period`, `modality`, `sessions`,
+  `examples`, `limits` (y `limit_notes`) y `comparison`/`window` con ventanas `recent` y
+  `previous` del mismo número de sesiones y la misma modalidad. `sample_size` incluye
+  `recent`, `previous`, `min` y `unit = "sessions"`. Si falta muestra o solo hay una
+  sesión, `insufficient_data`/`insufficient_evidence` se marca y `trend.available` es
+  `false` con `direction = "unknown"`: no se inventa tendencia.
+- **Separación cualitativa**: `observed` contiene el recuento y las tasas;
+  `qualitative` (y `qualitative_reading`) resume la lectura de Sam (`strength`, `focus`,
+  `next`) con `separate = true` y `counts_as_observed = false`. Los recuentos no se
+  traducen a porcentajes del C1 ni se infiere pronunciación del texto.
+- **Ventanas y filtros**: `period` acepta `all`/`todo`, días (`7d`, `30d`, `90d`, un
+  entero) o un rango `YYYY-MM-DD..YYYY-MM-DD` (también `from`/`to`); `modality` acepta
+  `all`, `spoken` (oral), `written` (escrita) y `mixed`. `window` y `min_sample` son
+  enteros positivos. Valores no válidos responden `400 invalid_query`.
+- **HTTP**: `GET /api/studio/progress` (alias `/api/studio/evolution`,
+  `/api/studio/progress/evolution`, `/api/studio/overview`) devuelve el documento en
+  `progress` y `evolution` y también en la raíz. El mismo documento aparece en
+  `GET /api/studio/state` y `GET /api/studio/evidence` bajo `progress` (sin alterar
+  `load_state()`).
+- **Interfaz**: Progreso ofrece filtros de periodo y modalidad por hash
+  (`#progress?period=…&modality=…`), separa «Conteo observado» de «Lectura cualitativa»,
+  muestra ejemplo por dimensión con «Abrir evidencia» y enlaza con `Mi inglés`
+  (`#library`) y sus patrones recurrentes. Abrir una evidencia conserva el periodo y la
+  modalidad en `back`; «Volver al periodo seleccionado» restaura el hash exacto. Con
+  historial vacío se muestra «Cómo obtener tu primera muestra» y el enlace a Practicar.

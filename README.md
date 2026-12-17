@@ -22,7 +22,13 @@ declarado, uso asistido, recuperación solicitada y uso espontáneo observado, c
 sesión, turno, tipo de tarea, pista máxima y origen. Solo cuentan palabras completas y
 tus turnos; una repetición del interlocutor queda por confirmar. Los usos y el nivel
 antiguos se conservan como datos heredados y el vencimiento se muestra aparte. Progreso
-muestra las conversaciones y revisiones, sin asignar niveles oficiales. En cada revisión
+explica qué ha cambiado con ejemplos y límites en repertorio, precisión, interacción,
+coherencia y fluidez: separa el conteo observado de la lectura cualitativa, compara
+ventanas equivalentes de la misma modalidad, indica el denominador de cada tasa y excluye
+los turnos del interlocutor. La fluidez solo usa audio grabado del alumno y se abstiene
+sin muestra acústica; una práctica escrita no cuenta como muestra oral. Desde cada ejemplo
+se abre la evidencia y se vuelve al mismo periodo seleccionado. No asigna niveles
+oficiales ni traduce recuentos a porcentajes del C1. En cada revisión
 puedes ver la cita en contexto —tipo, frase original, turno anterior y propuesta—,
 corregir una transcripción, aceptar, descartar o deshacer una sugerencia y marcar un
 fallo del reconocimiento. Solo las observaciones válidas y vigentes cuentan para el

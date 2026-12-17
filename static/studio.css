@@ -99,3 +99,27 @@ meter::-webkit-meter-optimum-value{background:var(--accent)}
 .badge-fading{background:#dcf3e6;color:#1e6b43}
 .badge-new{background:#ebe7fc;color:#463294}
 .badge-insufficient_evidence{background:#fdf0d5;color:#8a5a00}
+.progress-summary{margin:24px 0}
+.progress-filter-panel{border:1px solid var(--edge);border-radius:18px;padding:16px 20px;background:white;margin:14px 0}
+.progress-filter-group{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:8px 0}
+.progress-filter-group .actions{margin-top:0}
+.progress-period-filters .button,.progress-modality-filters .button{padding:7px 13px;font-size:14px}
+.progress-first-sample{border-color:var(--accent);background:#fdfcff}
+.progress-first-sample h2{margin-top:0}
+.progress-dimensions{align-items:stretch}
+.progress-dim{border-color:#dcd8ea}
+.progress-dim-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.progress-dim-head h3{margin:0 0 6px}
+.progress-meta{display:block;margin:6px 0}
+.progress-count,.progress-denominator{margin:6px 0}
+.progress-no-trend,.progress-insufficient,.progress-abstain,.progress-trend{margin:8px 0}
+.progress-examples{list-style:none;padding:0;margin:8px 0;display:grid;gap:10px}
+.progress-examples li{border-left:3px solid var(--edge);padding:4px 0 4px 12px}
+.progress-examples p{margin:4px 0}
+.progress-examples-block h4,.progress-qualitative h4{margin:12px 0 6px;font-size:15px}
+.progress-qualitative{border-top:1px dashed var(--edge);margin-top:12px;padding-top:4px}
+.progress-qualitative ul{margin:6px 0;padding-left:18px}
+.progress-limits{margin:10px 0 0;border-top:1px solid var(--edge);padding-top:8px}
+.progress-evidence-detail{border-color:var(--accent);background:#fdfcff;margin:16px 0}
+.progress-back{margin:0 0 12px}
+.progress-global-qualitative{margin:16px 0}

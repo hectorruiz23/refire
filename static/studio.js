@@ -7,7 +7,7 @@ const button = (label, action, id = '', primary = false) =>
 const tag = text => `<span class="tag">${esc(text)}</span>`;
 const storeKey = 'refire.studio.1';
 const markerKey = 'refire.studio.migration.1';
-let db = {notes:'', history:[], cards:[], audio:true, preview:false, current:null, pending:[], evidence:[], recurring:null};
+let db = {notes:'', history:[], cards:[], audio:true, preview:false, current:null, pending:[], evidence:[], recurring:null, progress:null};
 let versions = {sessions:{}, reviews:{}, jobs:{}, cards:{}, preferences:0};
 let serverState = null;
 let connection;
@@ -25,6 +25,9 @@ let catalog = [], offset = 0, filter = '', busy = false, recorder, timer, player
 let draftTimer = null;
 let editingEvidence = null;
 let turnTarget = null;
+let progressLoadedKey = null;
+let progressLoading = null;
+let progressFailedKey = null;
 const watched = new Set();
 const route = () => location.hash.slice(1).split('?')[0] || 'home';
 const hashParams = () => new URLSearchParams(location.hash.split('?')[1] || '');
@@ -254,8 +257,12 @@ function applyServer(payload) {
     cards: (state.cards || []).map(cardToLocal),
     evidence: Array.isArray(state.evidence) ? state.evidence : [],
     recurring: payload.recurring && typeof payload.recurring === 'object' ? payload.recurring : null,
+    progress: payload.progress && typeof payload.progress === 'object' ? payload.progress
+      : (payload.evolution && typeof payload.evolution === 'object' ? payload.evolution : null),
     unread: false
   };
+  progressLoadedKey = null;
+  progressFailedKey = null;
   ensureModel();
 }
 function sessionToLocal(session) {
@@ -1157,6 +1164,308 @@ function library() {
     </details>
     <div class="actions">${button('Practicar','recall',i)}${button('Editar','edit',i)}${button('Eliminar','remove',i)}</div></article>`).join('')}`;
 }
+const progressDimensionLabels = {repertoire:'Repertorio', precision:'Precisión', interaction:'Interacción',
+  coherence:'Coherencia', fluency:'Fluidez'};
+const progressPeriodOptions = [['all','Todo'],['7d','7 días'],['30d','30 días'],['90d','90 días']];
+const progressModalityOptions = [['all','Todas'],['spoken','Oral'],['written','Escrita']];
+function progressFilters() {
+  const params = hashParams();
+  return {
+    period: params.get('period') || 'all',
+    modality: params.get('modality') || 'all',
+    window: params.get('window') || '',
+    min_sample: params.get('min_sample') || ''
+  };
+}
+function progressFilterKey(filters = progressFilters()) {
+  return [filters.period || 'all', filters.modality || 'all', filters.window || '', filters.min_sample || ''].join('|');
+}
+function progressFilterHash(overrides = {}) {
+  const current = progressFilters();
+  const merged = {...current, ...overrides};
+  const query = new URLSearchParams();
+  if (merged.period && merged.period !== 'all') query.set('period', merged.period);
+  if (merged.modality && merged.modality !== 'all') query.set('modality', merged.modality);
+  if (merged.window) query.set('window', merged.window);
+  if (merged.min_sample) query.set('min_sample', merged.min_sample);
+  const text = query.toString();
+  return '#progress' + (text ? '?' + text : '');
+}
+function progressQueryString() {
+  const filters = progressFilters();
+  const query = new URLSearchParams();
+  if (filters.period && filters.period !== 'all') query.set('period', filters.period);
+  if (filters.modality && filters.modality !== 'all') query.set('modality', filters.modality);
+  if (filters.window) query.set('window', filters.window);
+  if (filters.min_sample) query.set('min_sample', filters.min_sample);
+  return query.toString();
+}
+function progressExampleHref(example, dimension) {
+  const filters = progressFilters();
+  const query = new URLSearchParams();
+  if (filters.period && filters.period !== 'all') query.set('period', filters.period);
+  if (filters.modality && filters.modality !== 'all') query.set('modality', filters.modality);
+  if (filters.window) query.set('window', filters.window);
+  if (filters.min_sample) query.set('min_sample', filters.min_sample);
+  const sid = example.session_id ?? example.session;
+  if (sid) query.set('session', sid);
+  if (example.turn !== null && example.turn !== undefined) query.set('turn', String(example.turn));
+  const evidenceId = example.evidence_id || example.observation_id || example.id;
+  if (evidenceId) query.set('evidence', evidenceId);
+  if (dimension) query.set('dimension', dimension);
+  query.set('back', progressFilterHash());
+  return '#progress?' + query.toString();
+}
+function formatRate(value) {
+  return Number.isFinite(Number(value)) ? Number(value).toFixed(2).replace(/\.00$/, '') : '—';
+}
+function progressExampleLabel(example) {
+  const bits = [];
+  if (example.date) bits.push(example.date);
+  if (example.session_title) bits.push(example.session_title);
+  if (Number.isInteger(Number(example.turn))) bits.push('Turno ' + (Number(example.turn) + 1));
+  if (example.kind) bits.push(evidenceKindLabel(example.kind));
+  if (example.marker) bits.push('Marcador: ' + example.marker);
+  return bits.join(' · ');
+}
+function progressExamplesHTML(dimension) {
+  const examples = Array.isArray(dimension.examples) ? dimension.examples : [];
+  if (!examples.length) return '<p class="sub">Sin ejemplos observados en esta muestra.</p>';
+  return '<ul class="progress-examples">' + examples.map(example => {
+    const label = progressExampleLabel(example);
+    const quote = example.quote || example.original || example.content || '';
+    const better = example.better || '';
+    const why = example.why || '';
+    const phrase = example.phrase && example.phrase !== quote ? example.phrase : '';
+    return '<li data-evidence="' + esc(example.evidence_id || example.id || '') + '">' +
+      (label ? '<small>' + esc(label) + '</small>' : '') +
+      (phrase ? '<p><b>' + esc(phrase) + '</b></p>' : '') +
+      (quote ? '<p class="context" lang="en">' + esc(quote) + '</p>' : '') +
+      (better ? '<p lang="en"><strong>' + esc(better) + '</strong></p>' : '') +
+      (why ? '<p class="sub">' + esc(why) + '</p>' : '') +
+      '<a class="turn-link" href="' + esc(progressExampleHref(example, dimension.key)) + '">Abrir evidencia</a></li>';
+  }).join('') + '</ul>';
+}
+function progressDimensionCard(dimension) {
+  const key = dimension.key || '';
+  const comparison = dimension.comparison || {};
+  const recent = comparison.recent || dimension.recent || {};
+  const previous = comparison.previous || dimension.previous || {};
+  const trend = dimension.trend || {};
+  const qualitative = dimension.qualitative || {};
+  const period = dimension.period || {};
+  const count = dimension.count ?? dimension.numerator;
+  const denominator = dimension.denominator;
+  const noAudio = key === 'fluency' && !dimension.audio_available;
+  let lines = '';
+  if (count !== null && count !== undefined) {
+    lines += '<p class="progress-count"><b>Conteo observado:</b> ' + esc(String(count)) +
+      ' ' + esc(dimension.count_label || '') + '</p>';
+  }
+  if (noAudio) {
+    lines += '<p class="observation-warning progress-abstain" role="status">Sin muestra acústica: no se puntúa la fluidez sin audio. Una práctica escrita no cuenta como muestra acústica.</p>';
+  } else if (denominator !== null && denominator !== undefined) {
+    lines += '<p class="progress-denominator"><b>Denominador:</b> ' + esc(String(denominator)) +
+      ' ' + esc(dimension.denominator_label || '') + ' · <b>Tasa:</b> ' +
+      esc(formatRate(dimension.rate)) + ' ' + esc(dimension.rate_label || '') + '</p>';
+  }
+  if (key === 'fluency' && !noAudio) {
+    lines += '<p><small><b>Palabras/min:</b> ' + esc(formatRate(dimension.words_per_minute)) +
+      ' · <b>Articulación:</b> ' + esc(formatRate(dimension.articulation_rate)) +
+      ' (denominador: ' + esc(String(dimension.articulation_denominator_s ?? 0)) + ' s de habla)' +
+      ' · <b>Pausas:</b> ' + esc(String(dimension.pause_count ?? 0)) + ' (' +
+      esc(String(dimension.pause_duration_s ?? 0)) + ' s) · <b>Muestras acústicas:</b> ' +
+      esc(String(dimension.acoustic_sample_count ?? 0)) + ' en ' +
+      esc(String(dimension.sessions ?? 0)) + ' sesión(es).</small></p>';
+  }
+  if (key === 'interaction') {
+    lines += '<p><small>Palabras del alumno: ' + esc(String(dimension.learner_words ?? 0)) +
+      ' · Preguntas: ' + esc(String(dimension.questions ?? 0)) +
+      ' · Palabras por turno: ' + esc(formatRate(dimension.words_per_turn)) + '.</small></p>';
+  }
+  if (key === 'precision') {
+    lines += '<p><small>Sugerencias de estilo aparte: ' + esc(String(dimension.suggestions ?? 0)) + '.</small></p>';
+  }
+  if (key === 'coherence') {
+    lines += '<p><small>Marcadores observados: ' + esc(String(dimension.marker_count ?? 0)) +
+      ' · Tasa de marcadores: ' + esc(formatRate(dimension.marker_rate)) + ' por 100 palabras del alumno.</small></p>';
+  }
+  if (key === 'repertoire') {
+    lines += '<p><small>Evidencias confirmadas: ' + esc(String(dimension.evidence_count ?? 0)) +
+      ' · Pendientes: ' + esc(String(dimension.pending_evidence ?? 0)) + '.</small></p>';
+  }
+  let windowBlock = '';
+  if (comparison.sufficient) {
+    windowBlock = '<p class="progress-trend"><small>Ventana reciente: ' +
+      esc(String(recent.count ?? '—')) + ' / ' + esc(String(recent.denominator ?? '—')) +
+      ' (' + esc(formatRate(recent.rate)) + ') · Ventana anterior: ' +
+      esc(String(previous.count ?? '—')) + ' / ' + esc(String(previous.denominator ?? '—')) +
+      ' (' + esc(formatRate(previous.rate)) + ') · ' + esc(trend.label || '') + '.</small></p>';
+  } else if (dimension.status === 'single_session') {
+    windowBlock = '<p class="sub progress-no-trend">Una sola sesión: hay ejemplos, sin tendencia inventada.</p>';
+  } else if (!noAudio) {
+    windowBlock = '<p class="observation-warning progress-insufficient" role="status">' +
+      esc(dimension.message || 'Datos insuficientes para comparar ventanas.') + '</p>';
+  }
+  const modalities = Array.isArray(dimension.modalities_present) && dimension.modalities_present.length > 1
+    ? ' · Modalidades en la muestra: ' + dimension.modalities_present.join(', ') : '';
+  const meta = '<small class="progress-meta">Periodo: ' + esc(period.label || '') +
+    ' · Modalidad: ' + esc(dimension.modality_label || '') +
+    ' · Sesiones: ' + esc(String(dimension.sessions ?? 0)) +
+    ' · Revisiones: ' + esc(String(dimension.reviews ?? 0)) + esc(modalities) + '</small>';
+  const libraryLink = key === 'repertoire'
+    ? '<p><a class="turn-link" href="#library">Ver evidencias en Mi inglés</a></p>'
+    : (key === 'precision' || key === 'coherence'
+      ? '<p><a class="turn-link" href="#library">Ver patrones recurrentes en Mi inglés</a></p>' : '');
+  const qualitativeHtml = qualitative.available && Array.isArray(qualitative.items)
+    ? '<div class="progress-qualitative"><h4>Lectura cualitativa de Sam (separada del conteo)</h4>' +
+      '<p class="sub">' + esc(qualitative.note || '') + '</p><ul>' +
+      qualitative.items.map(item => '<li>' +
+        (item.date ? '<small>' + esc(item.date) + '</small> ' : '') +
+        [item.strength, item.focus, item.next].filter(Boolean).map(esc).join(' · ') +
+        '</li>').join('') + '</ul></div>'
+    : '';
+  return '<article class="card progress-dim progress-' + esc(key) + '" data-dimension="' + esc(key) + '">' +
+    '<div class="progress-dim-head"><h3>' + esc(dimension.label || progressDimensionLabels[key] || key) + '</h3>' +
+    '<span class="badge">' + esc(dimension.insufficient_data ? 'Datos insuficientes' : (trend.available ? 'Comparable' : 'Sin tendencia')) + '</span></div>' +
+    '<p class="sub">' + esc(dimension.description || '') + '</p>' +
+    meta + lines + windowBlock +
+    '<div class="progress-examples-block"><h4>Ejemplos</h4>' + progressExamplesHTML(dimension) + '</div>' +
+    libraryLink + qualitativeHtml +
+    '<p class="progress-limits"><small><b>Límites:</b> ' + esc(dimension.limits || '') + '</small></p>' +
+    '</article>';
+}
+function progressFindExample(doc, evidenceId, sessionId, turn) {
+  const pool = [];
+  for (const dimension of doc?.dimensions || []) {
+    pool.push(...(dimension.examples || []));
+    pool.push(...(dimension.observed?.examples || []));
+    pool.push(...(dimension.recent?.examples || []));
+    pool.push(...(dimension.previous?.examples || []));
+  }
+  pool.push(...(doc?.examples || []));
+  for (const card of db.cards || []) if (Array.isArray(card.evidence)) pool.push(...card.evidence);
+  for (const review of db.history || []) pool.push(...(review.observations || []));
+  const normalized = pool.map(item => ({
+    ...item,
+    evidence_id: item.evidence_id || item.observation_id || item.id,
+    session_id: item.session_id || item.session,
+    quote: item.quote || item.original || item.content || item.turn_content || '',
+    better: item.better || '',
+    why: item.why || item.note || ''
+  }));
+  let match = null;
+  if (evidenceId) {
+    match = normalized.find(item => item.evidence_id === evidenceId ||
+      item.id === evidenceId || item.observation_id === evidenceId) || null;
+  }
+  if (!match && sessionId) {
+    match = normalized.find(item => String(item.session_id || '') === String(sessionId) &&
+      (turn === null || turn === '' || String(item.turn ?? '') === String(turn))) || null;
+  }
+  return match;
+}
+function progressEvidenceDetail(doc) {
+  const params = hashParams();
+  const evidenceId = params.get('evidence');
+  if (!evidenceId) return '';
+  const sessionId = params.get('session');
+  const turn = params.get('turn');
+  const item = progressFindExample(doc, evidenceId, sessionId, turn);
+  const back = params.get('back');
+  const fallback = progressFilterHash();
+  const backHref = typeof back === 'string' && /^#(?:progress|library)(?:\?.*)?$/.test(back)
+    ? back : fallback;
+  const backLabel = backHref.startsWith('#library') ? 'Volver al mismo filtro' : 'Volver al periodo seleccionado';
+  const header = '<div class="actions progress-back"><a class="button" href="' + esc(backHref) + '">' +
+    esc(backLabel) + '</a></div>';
+  if (!item) {
+    return '<section class="card progress-evidence-detail" id="progress-evidence-detail">' + header +
+      '<h3>Evidencia</h3><p class="sub">No se encontró la evidencia en esta muestra; vuelve al periodo seleccionado.</p>' +
+      '<p class="sub">Periodo conservado: ' + esc((doc?.period?.label) || '') + '.</p></section>';
+  }
+  const label = progressExampleLabel(item);
+  const quote = item.quote || item.original || item.content || '';
+  const better = item.better || '';
+  const why = item.why || '';
+  const phrase = item.phrase || item.expression || '';
+  return '<section class="card progress-evidence-detail" id="progress-evidence-detail">' + header +
+    '<h3>Evidencia</h3>' +
+    (label ? '<small>' + esc(label) + '</small>' : '') +
+    (phrase ? '<p><small>Expresión</small></p><p lang="en"><strong>' + esc(phrase) + '</strong></p>' : '') +
+    (quote ? '<p><small>Lo que dijiste o se citó</small></p><p class="context" lang="en">' + esc(quote) + '</p>' : '') +
+    (better ? '<p><small>Propuesta</small></p><p lang="en"><strong>' + esc(better) + '</strong></p>' : '') +
+    (why ? '<p>' + esc(why) + '</p>' : '') +
+    (item.kind ? '<p><small>Tipo: ' + esc(evidenceKindLabel(item.kind)) + ' · ' + esc(originLabel(item.origin)) + '</small></p>' : '') +
+    '<p class="sub">Abrir una evidencia no cambia el periodo ni la modalidad seleccionados.</p>' +
+    '</section>';
+}
+function progressSummary() {
+  const doc = db.progress;
+  if (!doc || typeof doc !== 'object') return '<p class="sub">Cargando progreso…</p>';
+  const filters = progressFilters();
+  const periodLinks = progressPeriodOptions.map(([key, label]) =>
+    '<a class="button' + (filters.period === key ? ' primary' : '') + '" href="' +
+    esc(progressFilterHash({period:key})) + '">' + esc(label) + '</a>').join('');
+  const modalityLinks = progressModalityOptions.map(([key, label]) =>
+    '<a class="button' + (filters.modality === key ? ' primary' : '') + '" href="' +
+    esc(progressFilterHash({modality:key})) + '">' + esc(label) + '</a>').join('');
+  const filtersHtml = '<section class="progress-filter-panel" id="progress-filters">' +
+    '<div class="progress-filter-group" role="group" aria-label="Periodo"><b>Periodo</b>' +
+    '<div class="actions progress-period-filters">' + periodLinks + '</div></div>' +
+    '<div class="progress-filter-group" role="group" aria-label="Modalidad"><b>Modalidad</b>' +
+    '<div class="actions progress-modality-filters">' + modalityLinks + '</div></div>' +
+    '<p class="sub">Periodo seleccionado: ' + esc(doc.period?.label || '') +
+    ' · Modalidad: ' + esc(doc.modality_label || '') +
+    ' · Solo se comparan ventanas equivalentes de la misma modalidad.</p></section>';
+  const first = doc.first_sample || doc.how_to_start;
+  const firstHtml = first ? '<article class="card progress-first-sample" id="progress-first-sample">' +
+    '<h2>' + esc(first.title || 'Cómo obtener tu primera muestra') + '</h2>' +
+    '<p>' + esc(first.message || doc.message || '') + '</p>' +
+    '<ol>' + (first.steps || []).map(step => '<li>' + esc(step) + '</li>').join('') + '</ol>' +
+    '<div class="actions"><a class="button primary" href="' + esc(first.href || '#practice') + '">' +
+    esc(first.label || 'Empezar una práctica') + '</a></div></article>' : '';
+  const dimensionsHtml = (doc.dimensions || []).map(progressDimensionCard).join('');
+  const qualitative = doc.qualitative && doc.qualitative.available && Array.isArray(doc.qualitative.items)
+    ? '<section class="card progress-global-qualitative"><h3>Lectura cualitativa de Sam</h3>' +
+      '<p class="sub">' + esc(doc.qualitative.note || '') + '</p>' +
+      '<p>' + doc.qualitative.items.map(item => esc([item.date, item.strength, item.focus, item.next].filter(Boolean).join(' · '))).join('<br>') + '</p></section>'
+    : '';
+  return '<section class="progress-summary" id="progress-summary">' +
+    '<p class="sub">Al abrir Progreso entiendes qué ha cambiado, en qué situaciones y con qué evidencia. Separamos la lectura cualitativa del conteo observado; los recuentos no se traducen a porcentajes del C1.</p>' +
+    '<div class="actions progress-links"><a class="button" href="#library">Mi inglés y evidencias</a><a class="button" href="#library">Dificultades recurrentes</a></div>' +
+    filtersHtml +
+    (doc.message ? '<p class="progress-message" role="status">' + esc(doc.message) + '</p>' : '') +
+    firstHtml +
+    progressEvidenceDetail(doc) +
+    '<div class="grid progress-dimensions">' + dimensionsHtml + '</div>' +
+    qualitative +
+    '<p class="sub progress-limits-global"><b>Límites del cálculo:</b> ' + esc(doc.limits || '') + '</p>' +
+    '</section>';
+}
+async function ensureProgress() {
+  if (route() !== 'progress') return;
+  const key = progressFilterKey();
+  if (progressLoadedKey === key && db.progress) return;
+  if (progressLoading === key) return;
+  if (progressFailedKey === key) return;
+  progressLoading = key;
+  try {
+    const query = progressQueryString();
+    const payload = await fetchJson('/api/studio/progress' + (query ? '?' + query : ''));
+    if (progressFilterKey() !== key) return;
+    const doc = payload.progress || payload.evolution || null;
+    if (doc && typeof doc === 'object') db.progress = doc;
+    progressLoadedKey = key;
+    progressFailedKey = null;
+  } catch (error) {
+    progressFailedKey = key;
+    if (!db.progress) notice(error.message || 'No se pudo cargar el progreso.');
+  } finally {
+    if (progressLoading === key) progressLoading = null;
+    if (route() === 'progress' && progressFilterKey() === key && progressFailedKey !== key) render();
+  }
+}
 function progress() {
   const params = hashParams();
   const targetSession = params.get('session');
@@ -1175,7 +1484,7 @@ function progress() {
   const graph = recent.map(r=>`<div class="trend"><small>${tag(r.kind || 'Práctica')}${when(r.time)}</small>
     <div><meter min="0" max="${Math.max(...recent.map(x=>x.turns))}" value="${r.turns}"></meter>
     <small>${r.turns} turnos · ${r.aids} ayudas</small></div></div>`).join('');
-  return `<h1>Progreso</h1>${backHref ? `<div class="actions recurring-back"><a class="button" href="${esc(backHref)}">Volver al mismo filtro</a></div>` : ''}<div class="grid">${stats.map(([n,t])=>`<div class="card"><span class="num">${n}</span>${t}</div>`).join('')}</div>
+  return `<h1>Progreso</h1>${backHref ? `<div class="actions recurring-back"><a class="button" href="${esc(backHref)}">Volver al mismo filtro</a></div>` : ''}${progressSummary()}<div class="grid">${stats.map(([n,t])=>`<div class="card"><span class="num">${n}</span>${t}</div>`).join('')}</div>
     ${active.length || allObservations.length ? `<p class="sub">Evidencias vigentes — errores: ${counts.error} · mejoras: ${counts.optional} · transcripciones: ${counts.transcription}. Las descartadas y los fallos de reconocimiento no cuentan para el perfil.</p>` : ''}
     ${graph ? '<details><summary>Últimas sesiones</summary>'+graph+'</details>' : ''}
     <div class="row"><h2>Revisiones de Sam</h2>${button('Evaluación oral','filter','Evaluación')}</div>
@@ -1227,6 +1536,7 @@ function render() {
   if (route()==='progress') {
     const target = document.querySelector('.turn-target');
     if (target) requestAnimationFrame(()=>target.scrollIntoView({block:'center'}));
+    void ensureProgress();
   }
   if ($('filter')) $('filter').onchange = e=>{filter=e.target.value;render();};
   if ($('draft')) {
@@ -1456,6 +1766,10 @@ function applyReviewSlice(payload) {
   };
   db.history = (state.history || []).map(reviewToLocal);
   if (payload.recurring && typeof payload.recurring === 'object') db.recurring = payload.recurring;
+  if (payload.progress && typeof payload.progress === 'object') db.progress = payload.progress;
+  else if (payload.evolution && typeof payload.evolution === 'object') db.progress = payload.evolution;
+  progressLoadedKey = null;
+  progressFailedKey = null;
   const previous = new Map(db.pending.map(job => [job.id, job]));
   db.pending = (state.pending || []).map(review => {
     const local = pendingToLocal(review);
@@ -1581,6 +1895,9 @@ function resumePending() {
   }
 }
 function applyEvidenceResult(result) {
+  if (result.progress && typeof result.progress === 'object') db.progress = result.progress;
+  progressLoadedKey = null;
+  progressFailedKey = null;
   const card = db.cards.find(c => c.id === (result.card_id || result.evidence?.card_id));
   if (!card) return;
   if (result.summary) card.summary = result.summary;
@@ -1901,6 +2218,7 @@ window.onhashchange=()=>{
   endRecording(true);
   if (route()!=='chat') silence();
   if (!busy) notice();
+  if (route()==='progress') { progressLoadedKey = null; progressFailedKey = null; }
   render();
   window.scrollTo(0,0);
 };

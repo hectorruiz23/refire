@@ -198,6 +198,27 @@ class Handler(BaseHTTPRequestHandler):
                         status=_param("status", "estado"),
                     )
                 return self._json(200, {"ok": True, "recurring": payload, **payload})
+            if path in ("/api/studio/progress", "/api/studio/evolution",
+                        "/api/studio/progress/evolution", "/api/studio/overview"):
+                query = parse_qs(urlparse(self.path).query)
+                def _progress_param(*names):
+                    for name in names:
+                        values = query.get(name)
+                        if values and values[0] != "":
+                            return values[0]
+                    return None
+                with store.open_studio() as studio_store:
+                    payload = studio.progress_payload(
+                        studio_store,
+                        period=_progress_param("period", "periodo", "range"),
+                        modality=_progress_param("modality", "modalidad"),
+                        window=_progress_param("window", "ventana", "sessions"),
+                        min_sample=_progress_param("min_sample", "min", "muestra"),
+                        from_date=_progress_param("from", "desde"),
+                        to_date=_progress_param("to", "hasta"),
+                    )
+                return self._json(200, {"ok": True, "progress": payload,
+                                        "evolution": payload, **payload})
             if path in ("/api/studio/cards/evidence", "/api/studio/card/evidence",
                         "/api/studio/recovery", "/api/studio/recoveries"):
                 query = parse_qs(urlparse(self.path).query)
