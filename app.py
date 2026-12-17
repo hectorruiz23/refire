@@ -272,6 +272,23 @@ class Handler(BaseHTTPRequestHandler):
                         studio_store, session_id=session_id, plan_id=plan_id,
                     )
                 return self._json(200, {"ok": True, **payload})
+            if path in ("/api/studio/classic", "/api/studio/classic/resolve",
+                        "/api/classic", "/api/classic/resolve"):
+                query = parse_qs(urlparse(self.path).query)
+                kind = (query.get("kind") or query.get("type") or query.get("tipo")
+                        or [None])[0]
+                item_id = (query.get("id") or query.get("drill_id")
+                           or query.get("phrase") or query.get("phrase_id")
+                           or query.get("pid") or [None])[0]
+                catalog_only = str((query.get("catalog") or [""])[0]).strip().lower() in (
+                    "1", "true", "yes", "si", "sí"
+                )
+                with store.open_studio() as studio_store:
+                    payload = studio.classic_payload(
+                        studio_store, kind=kind, item_id=item_id,
+                        catalog_only=catalog_only,
+                    )
+                return self._json(200, {"ok": True, **payload})
             if path == "/api/studio/evidence":
                 with store.open_studio() as studio_store:
                     payload = studio.evidence_payload(studio_store)

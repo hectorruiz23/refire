@@ -24,6 +24,7 @@
       <button class="tab" type="button" role="tab" id="tab-drills" aria-controls="panel-drills" aria-selected="false" tabindex="-1" data-tab="drills">Drills</button>
       <button class="tab" type="button" role="tab" id="tab-shadow" aria-controls="panel-shadow" aria-selected="false" tabindex="-1" data-tab="shadow">Shadowing</button>
     </nav>
+    <a class="btn btn--ghost btn--sm back-studio" id="back-studio" href="studio.html#home">Volver al estudio</a>
   </div>
 </header>
 
@@ -227,6 +228,7 @@
       </div>
     </div>
 
+    <p class="small muted" id="drill-deeplink-status" role="status" aria-live="polite" hidden></p>
     <div class="drill-grid">
       <div class="drill" id="drill-card"></div>
       <aside class="drill-rail" aria-label="Sesión de hoy">
@@ -311,6 +313,15 @@
         <span class="shadow__error-icon" aria-hidden="true">⚠</span>
         <p id="shadow-error-text"></p>
         <button class="btn btn--ghost btn--sm" type="button" id="btn-shadow-retry">Reintentar</button>
+      </div>
+      <div class="result classic-fallback" id="shadow-fallback" hidden role="status">
+        <p id="shadow-fallback-text"></p>
+        <div class="actions">
+          <a class="btn btn--sm" id="link-shadow-fallback-catalog" href="#shadow">Ver catálogo de shadowing</a>
+          <a class="btn btn--sm" id="link-shadow-fallback-drills" href="#drills">Abrir drills</a>
+          <a class="btn btn--sm" id="link-shadow-fallback-studio" href="studio.html#practice">Practicar por escrito en el estudio</a>
+          <button class="btn btn--ghost btn--sm" type="button" id="btn-shadow-reload" hidden>Reintentar carga</button>
+        </div>
       </div>
     </div>
   </section>

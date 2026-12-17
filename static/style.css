@@ -1714,3 +1714,8 @@ tbody tr:last-child td { border-block-end: 0; }
   #panel-hablar .talk-turns li { grid-template-columns: 1fr; gap: 4px; }
   #panel-hablar .talk-turns p { font-size: .92rem; }
 }
+
+/* RF-39: vuelta al estudio y alternativas de las actividades clásicas */
+.back-studio{white-space:nowrap}
+.classic-fallback{border-color:var(--accent,#9985eb);background:#fdfcff;color:inherit}
+.classic-fallback .actions{flex-wrap:wrap;gap:8px}

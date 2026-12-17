@@ -149,6 +149,12 @@ se intenta utilizar una voz inglesa local del navegador.
 
 [Refire clásico](http://127.0.0.1:8770/index.html) conserva las sesiones con ChatGPT,
 el registro, los drills y el shadowing. Sus informes permanecen separados del profesor.
+Desde Hoy puedes abrir un drill o una frase de shadowing concretos por su id, volver sin
+perder sesión, borrador ni objetivo y, si falta audio o material, ver el catálogo o una
+alternativa escrita. El escenario de integración sin red y la guía para juzgar la
+continuidad de personaje y las objeciones creíbles están en
+[docs/rf39-integracion.md](docs/rf39-integracion.md); ejecútalo con
+`python3 scripts/rf39_scenario.py`.
 
 ## Arrancar
 

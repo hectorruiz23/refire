@@ -941,7 +941,7 @@ function planHash(overrides = {}) {
 }
 // Solo se ofrecen las actividades que el estudio ya sabe iniciar. Si el
 // planificador devuelve un tipo futuro, se oculta hasta que tenga flujo real.
-const implementedKinds = new Set(['resume', 'review', 'pattern', 'scene', 'free',
+const implementedKinds = new Set(['resume', 'review', 'pattern', 'drill', 'shadow', 'scene', 'free',
   'reformulate', 'explain', 'quick']);
 function isImplementedAction(action) {
   return !!(action && typeof action === 'object' && implementedKinds.has(action.kind));
@@ -1025,7 +1025,9 @@ function plannerCard() {
   const actionButton = action.kind === 'free'
     ? '<a class="button primary" href="#practice">Elegir libremente</a>'
     : button(action.kind === 'resume' ? 'Reanudar' : action.kind === 'review' ? 'Empezar repaso'
-      : action.kind === 'pattern' ? 'Practicar patrón' : 'Empezar', 'next-start', action.id, true);
+      : action.kind === 'pattern' ? 'Practicar patrón'
+      : action.kind === 'drill' ? 'Abrir drill' : action.kind === 'shadow' ? 'Abrir shadowing'
+      : 'Empezar', 'next-start', action.id, true);
   const freeLink = '<a class="button" href="#practice">Práctica libre</a>';
   const otherButton = button('Otra propuesta', 'next-other');
   return '<section class="card planner-card' + (action.kind === 'resume' ? ' planner-resume' : '') +
@@ -1125,6 +1127,7 @@ async function ensureNext() {
     if (nextLoading === key) nextLoading = null;
     // También se repinta al fallar: el catálogo y la práctica libre siguen a mano.
     if (route() === 'home' && planKey() === key) render();
+    if (classicReturnPending) scheduleClassicReturnFocus();
   }
 }
 function scheduleDueRefresh() {
@@ -1687,6 +1690,171 @@ async function practiceMic() {
     throw error;
   }
 }
+function classicActionHref(id) {
+  const doc = db.planner && typeof db.planner === 'object' ? db.planner.classic : null;
+  const key = String(id || '');
+  if (doc) {
+    if (doc.drills && key === String(doc.drills.id || doc.drills.drill_id || '')) return classicHref('drill', key);
+    if (doc.shadow && key === String(doc.shadow.id || doc.shadow.phrase_id || '')) return classicHref('shadow', key);
+  }
+  if (String(id).startsWith('drill:')) return classicHref('drill', String(id).slice(6));
+  if (String(id).startsWith('shadow:')) return classicHref('shadow', String(id).slice(7));
+  return '';
+}
+function classicSafeHash(value) {
+  const text = String(value || '').trim();
+  return /^#(?:home|practice|library|progress|settings|chat|recall)(?:\?[^\s#]*)?$/.test(text)
+    ? text : '#home';
+}
+function classicReturnHash() {
+  return classicSafeHash(location.hash || '#home');
+}
+function classicWithReturn(href) {
+  const raw = String(href || '');
+  if (!raw.startsWith('index.html')) return raw;
+  const parts = raw.split('#');
+  const target = (parts[1] || 'sesion').split('?')[0];
+  const query = new URLSearchParams(parts[1] && parts[1].includes('?') ? parts[1].split('?')[1] : '');
+  query.set('from', 'studio');
+  query.set('return', classicReturnHash());
+  return 'index.html#' + target + '?' + query.toString();
+}
+function classicHref(kind, id = '', extra = {}) {
+  const target = kind === 'shadow' ? 'shadow' : 'drills';
+  const query = new URLSearchParams();
+  if (id) query.set(target === 'shadow' ? 'phrase' : 'id', String(id));
+  if (extra.pattern) query.set('pattern', String(extra.pattern));
+  if (extra.catalog) query.set('catalog', '1');
+  query.set('from', 'studio');
+  query.set('return', classicReturnHash());
+  return 'index.html#' + target + '?' + query.toString();
+}
+function classicLink(label, href, opts = {}) {
+  return '<a class="button' + (opts.primary ? ' primary' : '') + '" data-classic-link' +
+    (opts.action ? ' data-action="' + esc(opts.action) + '" data-id="' + esc(opts.id || '') + '"' : '') +
+    ' href="' + esc(href) + '">' + esc(label) + '</a>';
+}
+function classicAlternativeHtml(alt) {
+  if (!alt || typeof alt !== 'object') return '';
+  const href = alt.href || '#practice';
+  if (String(href).startsWith('index.html')) return classicLink(alt.label || 'Abrir alternativa', href);
+  return '<a class="button" href="' + esc(href) + '">' + esc(alt.label || 'Practicar por escrito') + '</a>';
+}
+function classicCard() {
+  const failed = nextFailedKey !== null || !!(db.planner && db.planner.ok === false);
+  const doc = db.planner && typeof db.planner === 'object' ? db.planner.classic : null;
+  if (!doc) {
+    if (failed) {
+      return '<section class="card classic-card" id="classic-practice" tabindex="-1" aria-label="Práctica clásica">' +
+        '<div class="planner-head">' + tag('Práctica clásica') + '<span class="badge">Consola clásica</span></div>' +
+        '<p class="sub">No se pudo cargar la recomendación clásica. El catálogo de drills y shadowing sigue disponible.</p>' +
+        '<div class="actions">' + classicLink('Abrir catálogo de drills', classicHref('drill', '', {catalog: true})) +
+        classicLink('Abrir catálogo de shadowing', classicHref('shadow', '', {catalog: true})) +
+        '<a class="button" href="#practice">Práctica libre</a></div></section>';
+    }
+    return '<section class="card classic-card" id="classic-practice" tabindex="-1" aria-busy="true" aria-label="Práctica clásica">' +
+      '<div class="planner-head">' + tag('Práctica clásica') + '</div>' +
+      '<p class="sub" role="status">Cargando drills y shadowing clásicos…</p>' +
+      '<div class="actions">' + classicLink('Abrir catálogo de drills', classicHref('drill', '', {catalog: true})) +
+      classicLink('Abrir catálogo de shadowing', classicHref('shadow', '', {catalog: true})) + '</div></section>';
+  }
+  const drill = doc.drills && typeof doc.drills === 'object' ? doc.drills : {};
+  const shadow = doc.shadow && typeof doc.shadow === 'object' ? doc.shadow : {};
+  let drillBody = '';
+  if (drill.available) {
+    drillBody = '<h3>' + esc(drill.title || 'Drill clásico') + '</h3>' +
+      (drill.prompt ? '<p class="classic-prompt" lang="en">' + esc(drill.prompt) + '</p>' : '') +
+      '<p class="sub">' + esc(drill.reason || '') + '</p>' +
+      '<div class="actions">' + classicLink('Abrir drill', classicHref('drill', drill.id || drill.drill_id, {pattern: drill.pattern}), {primary: true}) +
+      classicLink('Ver catálogo de drills', classicHref('drill', '', {catalog: true})) + '</div>';
+  } else {
+    drillBody = '<h3>Drills clásicos</h3><p class="observation-warning" role="status">' +
+      esc(drill.message || 'No hay drills disponibles en este momento; se ofrece el catálogo y una práctica alternativa.') + '</p>' +
+      '<div class="actions">' + classicLink('Abrir catálogo de drills', classicHref('drill', '', {catalog: true})) +
+      classicAlternativeHtml(drill.alternative) +
+      (!drill.alternative ? '<a class="button" href="#practice">Practicar una escena</a>' : '') + '</div>';
+  }
+  let shadowBody = '';
+  if (shadow.available) {
+    shadowBody = '<h3>' + esc(shadow.title || 'Shadowing clásico') + '</h3>' +
+      (shadow.text ? '<p class="classic-prompt" lang="en">' + esc(shadow.text) + '</p>' : '') +
+      '<p class="sub">' + esc(shadow.reason || '') + '</p>' +
+      '<div class="actions">' + classicLink('Abrir shadowing', classicHref('shadow', shadow.id || shadow.phrase_id), {primary: true}) +
+      classicLink('Ver catálogo de shadowing', classicHref('shadow', '', {catalog: true})) + '</div>';
+  } else {
+    shadowBody = '<h3>Shadowing clásico</h3><p class="observation-warning" role="status">' +
+      esc(shadow.message || 'No hay audio o material de shadowing; se ofrece una alternativa.') + '</p>' +
+      '<div class="actions">' + classicLink('Abrir catálogo de shadowing', classicHref('shadow', '', {catalog: true})) +
+      classicAlternativeHtml(shadow.alternative) +
+      (!shadow.alternative ? '<a class="button" href="#practice">Practicar por escrito</a>' : '') + '</div>';
+  }
+  return '<section class="card classic-card" id="classic-practice" tabindex="-1" aria-label="Práctica clásica">' +
+    '<div class="planner-head">' + tag('Práctica clásica') +
+    '<span class="badge">Drills · Shadowing</span></div>' +
+    '<p class="sub">Abre un drill o shadowing con los controles clásicos y vuelve sin perder tu sesión, borrador u objetivo.</p>' +
+    '<div class="classic-block" data-classic="drill" data-drill-id="' + esc(drill.id || '') + '">' + drillBody + '</div>' +
+    '<div class="classic-block" data-classic="shadow" data-shadow-id="' + esc(shadow.id || '') + '">' + shadowBody + '</div>' +
+    '</section>';
+}
+let classicReturnPending = false;
+let classicReturnTimer = null;
+let lastDraftSnapshot = '';
+function markClassicReturnPending() {
+  classicReturnPending = true;
+  try { sessionStorage.setItem('refire.studio.classicReturn', classicReturnHash()); } catch { /* sin almacenamiento */ }
+}
+function scheduleClassicReturnFocus(delay = 60) {
+  clearTimeout(classicReturnTimer);
+  classicReturnTimer = setTimeout(restoreClassicReturnFocus, delay);
+}
+function stripReturnParams() {
+  const raw = location.hash.slice(1);
+  if (!raw.includes('from=classic') && !raw.includes('focus=classic')) return;
+  const [name, queryText = ''] = raw.split('?');
+  const query = new URLSearchParams(queryText);
+  query.delete('from');
+  query.delete('focus');
+  if (query.get('focus') === 'classic') query.delete('focus');
+  const text = query.toString();
+  try { history.replaceState(null, '', '#' + name + (text ? '?' + text : '')); } catch { /* file:// */ }
+}
+function restoreClassicReturnFocus() {
+  if (!classicReturnPending) return;
+  const params = hashParams();
+  const fromClassic = params.get('from') === 'classic' || params.get('focus') === 'classic';
+  if (!fromClassic && !(document.activeElement === document.body)) return;
+  classicReturnPending = false;
+  clearTimeout(classicReturnTimer);
+  classicReturnTimer = null;
+  const page = route();
+  let target = document.querySelector('#classic-practice') || document.querySelector('#next-practice');
+  if (page === 'chat') target = $('draft') || $('log');
+  else if (page === 'recall') target = $('recall-answer');
+  else if (page === 'practice') target = $('practice-answer') || document.querySelector('[data-action=practice-submit]');
+  else if (page === 'progress' || page === 'library' || page === 'settings') {
+    target = document.querySelector('#panel h1, #panel h2, #panel') || $('panel');
+  }
+  if (target) {
+    if (!target.matches('input,textarea,select,button,a,[tabindex]')) target.setAttribute('tabindex', '-1');
+    target.focus({ preventScroll: false });
+    if (typeof target.scrollIntoView === 'function') target.scrollIntoView({ block: 'nearest' });
+  }
+  notice('Has vuelto de la práctica clásica. Tu sesión, borrador y objetivo siguen guardados.');
+  try { sessionStorage.removeItem('refire.studio.classicReturn'); } catch { /* sin almacenamiento */ }
+  stripReturnParams();
+}
+async function flushDraftBeforeClassic() {
+  if (!db.current) return;
+  cancelDraftSave();
+  db.current.updatedAt = Date.now();
+  try { await sendState({current:toSessionState(db.current, 'open')}); } catch { /* el estudio conserva su copia */ }
+}
+async function openClassic(href) {
+  if (!href) return;
+  markClassicReturnPending();
+  await flushDraftBeforeClassic();
+  location.href = classicWithReturn(href);
+}
 function home() {
   const focus = db.history.length ? db.history[0].focus : '';
   return `<div class="row"><h1>¿Hablamos en inglés?</h1>${button('Hablar con Sam','tutor')}</div>
@@ -1694,7 +1862,8 @@ function home() {
     ${openSessionCard()}
     ${tutorHomeCard()}
     ${activeProposal() ? plannerCard() : plannerFallback()}
-    ${plannerWarning()}`;
+    ${plannerWarning()}
+    ${classicCard()}`;
 }
 function practice() {
   if (hashParams().get('activity')) return practiceView();
@@ -3534,6 +3703,7 @@ function render() {
       }
     };
   }
+  if (classicReturnPending) scheduleClassicReturnFocus();
 }
 async function begin(scene) {
   if (db.current && !confirm('¿Descartar la conversación en curso?')) return;
@@ -4160,7 +4330,18 @@ async function act(action,id) {
         location.hash = '#practice?' + query.toString();
         return;
       }
+      if (plan.kind === 'drill' || plan.kind === 'shadow') {
+        const href = plan.classic_url || (plan.kind === 'drill'
+          ? classicHref('drill', plan.drill_id, {pattern: plan.pattern})
+          : classicHref('shadow', plan.phrase_id));
+        return openClassic(href);
+      }
       if (plan.kind === 'free') return go('practice');
+      return;
+    }
+    case 'classic-open': {
+      const href = classicActionHref(id);
+      if (href) return openClassic(href);
       return;
     }
     case 'next-other': {
@@ -4718,6 +4899,16 @@ function handleAction(e) {
   run(()=>act(b.dataset.action,b.dataset.id),'Un momento, Sam está preparando la respuesta…');
 }
 $('view').onclick = handleAction;
+document.addEventListener('click', e => {
+  const link = e.target && e.target.closest
+    ? e.target.closest('a[data-classic-link], a[href^="index.html"]') : null;
+  if (!link) return;
+  if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button) return;
+  e.preventDefault();
+  const raw = link.getAttribute('href') || 'index.html#home';
+  const href = raw.startsWith('index.html') ? classicWithReturn(raw) : raw;
+  run(() => openClassic(href), 'Guardando tu sesión antes de abrir la práctica clásica…');
+});
 if ($('recovery')) $('recovery').onclick = handleAction;
 $('view').addEventListener('toggle', e=>{
   if (e.target.open && route()==='chat' && db.current && db.current.lastAid!==db.current.lines.length) {
@@ -4761,6 +4952,14 @@ window.onpagehide=()=>{
   endPracticeRecording(true);
   stopPracticeTimer();
   silence();
+  if (db.current) {
+    cancelDraftSave();
+    try {
+      fetch('/api/studio/state', {method:'POST', keepalive:true,
+        headers:{'X-Refire':'studio','Content-Type':'application/json'},
+        body:JSON.stringify({state:{current:toSessionState(db.current, 'open')}})}).catch(()=>{});
+    } catch { /* sin red al cerrar */ }
+  }
   for (const source of subscriptions) source.close();
   subscriptions.clear();
   watched.clear();
@@ -4790,6 +4989,13 @@ async function initApp() {
   watched.clear();
   notice('Cargando…');
   try {
+    const params = hashParams();
+    let classicMarker = null;
+    try { classicMarker = sessionStorage.getItem('refire.studio.classicReturn'); } catch { /* sin almacenamiento */ }
+    classicReturnPending = !!(classicMarker || params.get('from') === 'classic' || params.get('focus') === 'classic');
+    if (classicReturnPending && !classicMarker) {
+      try { sessionStorage.setItem('refire.studio.classicReturn', classicReturnHash()); } catch { /* sin almacenamiento */ }
+    }
     const [data,models,server] = await Promise.all([
       fetch('scenes.json').then(response=>response.json()),
       request('models',{}),
