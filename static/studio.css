@@ -191,3 +191,20 @@ meter::-webkit-meter-optimum-value{background:var(--accent)}
 .oral-back{margin:0 0 12px}
 .oral-tasks-detail{margin:12px 0}
 .oral-next{margin-top:12px}
+
+.recall-view h1{font-size:clamp(28px,3.4vw,40px)}
+.recall-situation-card{border-color:var(--accent);background:#fdfcff}
+.recall-situation{font-size:20px;line-height:1.45;border-left:3px solid var(--lilac);padding-left:12px}
+.recall-hint{border-color:#dcd8ea;background:#f7f5ff}
+.recall-hint-text{margin:4px 0}
+.recall-example{font-family:Georgia,serif;color:var(--ink)}
+.recall-feedback-card{border-left:3px solid var(--accent);background:var(--lilac)}
+.recall-feedback{margin:6px 0}
+.recall-answer-card textarea{min-height:96px}
+.recall-answer-card small{display:block;margin-top:8px}
+.recall-result{border-color:var(--accent);background:#fdfcff}
+.recall-assessment{border-top:1px dashed var(--edge);margin-top:14px;padding-top:6px}
+.recall-assessment h3{margin-bottom:4px;font-size:17px}
+@media(max-width:720px){.recall-answer-card .actions button,.recall-answer-card .actions .button,
+.recall-result .actions button,.recall-result .actions .button{flex:1 1 auto;text-align:center}
+.recall-situation{font-size:18px}}

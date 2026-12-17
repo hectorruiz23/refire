@@ -547,3 +547,55 @@ guardada no altera `load_state()`; `GET /api/studio/state` y
   formulario de muestra, faltantes, pausa/omisión/reanudación, práctica libre,
   dimensiones con nivel/muestra/confianza y feedback; cada juicio enlaza la
   muestra citada.
+
+## Recuperar vocabulario con pistas graduadas (RF-29)
+
+Desde Mi inglés y desde el repaso de Hoy se abre la tarjeta por `card_id` en
+`#recall?card=…`. La presentación inicial muestra solo la situación (`cue`
+saneada para no contener la expresión ni sus alternativas); la expresión objetivo
+no aparece en título, subtítulo, audio ni texto accesible. El audio del botón
+«Escuchar situación» lee esa misma situación saneada.
+
+- **Pistas**: avanzan por significado (`1`), primera palabra (`2`) y solución
+  completa con ejemplo (`3`). En expresiones de una sola palabra se omite el
+  nivel `2`: pedirlo salta a la solución. La pista pedida se persiste en
+  `recall_attempts` para sobrevivir a una recarga. El ejemplo se toma de la
+  tarjeta si existiera o se compone de forma determinista con la expresión.
+- **Entrada**: acepta voz (transcripción en `/api/coach/listen`) o teclado; si el
+  micrófono o la transcripción fallan, el cuadro de texto sigue disponible.
+- **Comunicación y recuperación**: cada intento separa `communication` (la
+  formulación transmite la idea, incluidas alternativas configuradas) de
+  `literal` (aparece la expresión objetivo o una alternativa válida). Una
+  formulación no literal deja el intento abierto para reintentar la expresión;
+  la primera respuesta se conserva. La autoevaluación se guarda en el intento
+  (`self_assessment`: `communication`, `retrieval`) sin recalificar un cierre ya
+  guardado.
+- **Calendario**: al cerrar un acierto literal sin pista ni solución se sube un
+  nivel y el vencimiento usa los intervalos vigentes de `Mi inglés` (1, 3, 7, 14
+  y 30 días, con tope en 30 días). Cualquier fallo, pista pedida o solución
+  mostrada deja el nivel en 0 y programa el repaso en 10 minutos. `lib/srs.py` y
+  su calendario clásico no se tocan.
+- **Evidencias (M3A)**: el cierre guarda una evidencia deduplicada por intento:
+  `recognition` con origen `recall_card`, `valid_alternative` o `formulation`
+  (con `used_expression = false` si no se usó la expresión literal) y
+  `assisted` con `max_clue` y origen `clue` o `solution_shown`. Mostrar la
+  solución nunca crea evidencia `spontaneous`. Abandonar antes de responder deja
+  la tarjeta intacta (vencimiento, nivel y evidencias).
+- **HTTP**: `GET /api/studio/recall` (alias `/api/studio/card/recall`,
+  `/api/studio/cards/recall`, `/api/studio/vocabulary/recall`) acepta `card_id`
+  (alias `card`, `id`) y `attempt_id`; crea o retoma un intento abierto y, si el
+  último está respondido, devuelve su resultado. `POST /api/studio/recall`
+  acepta `action: start|hint|answer|finish|assess|abandon`, `attempt_id` y
+  `card_id`; `answer` admite `answer`/`text`, `self_assessment` y `now` (ms o
+  ISO) para reloj fijo. El cierre es transaccional e idempotente: repetir la
+  respuesta, un reintento de red o una recarga devuelven el resultado original
+  sin volver a mover el vencimiento ni duplicar la evidencia. Errores:
+  `422 invalid_recall`, `404 recall_not_found`, `404 not_found` y
+  `400 invalid_query`.
+- **Tabla**: `recall_attempts` (`id`, `card_id` FK, `status`
+  `open|answered|abandoned`, `first_answer`, `final_answer`, `max_clue`,
+  `communication`, `literal`, `solution_shown`, `self_assessment` JSON,
+  `outcome`, `evidence_id`, `due_before`/`due_after`,
+  `level_before`/`level_after`, `interval_days`, `created_at`, `updated_at`,
+  `answered_at`, `version`) se crea al abrir bases anteriores sin subir
+  `SCHEMA_VERSION`, como `evidence` y `job_meta`.

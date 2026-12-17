@@ -174,6 +174,23 @@ class Handler(BaseHTTPRequestHandler):
                 with store.open_studio() as studio_store:
                     payload = studio.state_payload(studio_store)
                 return self._json(200, {"ok": True, **payload})
+            if path in ("/api/studio/recall", "/api/studio/card/recall",
+                        "/api/studio/cards/recall", "/api/studio/vocabulary/recall"):
+                query = parse_qs(urlparse(self.path).query)
+                def _recall_param(*names):
+                    for name in names:
+                        values = query.get(name)
+                        if values and values[0] != "":
+                            return values[0]
+                    return None
+                with store.open_studio() as studio_store:
+                    payload = studio.recall_payload(
+                        studio_store,
+                        card_id=_recall_param("card_id", "card", "id"),
+                        attempt_id=_recall_param("attempt_id", "attempt"),
+                        now=_recall_param("now"),
+                    )
+                return self._json(200, payload)
             if path in ("/api/studio/next", "/api/studio/planner",
                         "/api/studio/practice/next", "/api/studio/recommendation"):
                 query = parse_qs(urlparse(self.path).query)
@@ -494,6 +511,20 @@ class Handler(BaseHTTPRequestHandler):
                 with store.open_studio() as studio_store:
                     payload = studio.add_card(studio_store, body)
                 return self._json(200, {"ok": True, **payload})
+            if path in ("/api/studio/recall", "/api/studio/card/recall",
+                        "/api/studio/cards/recall", "/api/studio/vocabulary/recall") or (
+                path.startswith("/api/studio/recall/")
+                and path.rsplit("/", 1)[-1] in (
+                    "start", "hint", "answer", "finish", "assess", "abandon"
+                )
+            ):
+                body = self._json_body()
+                if path.startswith("/api/studio/recall/") and "action" not in body:
+                    body = dict(body)
+                    body["action"] = path.rsplit("/", 1)[-1]
+                with store.open_studio() as studio_store:
+                    payload = studio.handle_recall(studio_store, body)
+                return self._json(200, payload)
 
             if path == "/api/scenario":
                 data = self._json_body()
