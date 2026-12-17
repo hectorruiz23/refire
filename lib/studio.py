@@ -11,7 +11,7 @@ import json
 import time
 from collections import OrderedDict
 
-from . import store
+from . import observations, store
 
 MAX_TEXT = 4000
 MAX_LONG_TEXT = 10000
@@ -65,6 +65,26 @@ class ImportConfirmationRequired(StudioError):
 class NotFound(StudioError):
     code = "not_found"
     status = 404
+
+
+class InvalidObservation(StudioError):
+    code = "invalid_observation"
+    status = 422
+
+
+class InvalidCorrection(StudioError):
+    code = "invalid_correction"
+    status = 422
+
+
+class ObservationNotFound(StudioError):
+    code = "observation_not_found"
+    status = 404
+
+
+class InvalidCard(StudioError):
+    code = "invalid_card"
+    status = 422
 
 
 def _now_ms() -> int:
@@ -162,11 +182,22 @@ def _items(value, label, *, exc=InvalidImport):
     clean = []
     for index, raw in enumerate(items):
         item = _obj(raw, "%s[%d]" % (label, index), exc)
-        for key in ("said", "better", "why", "phrase", "cue"):
+        for key in ("quote", "said", "better", "why", "phrase", "cue",
+                    "explanation", "alternative", "category", "type", "kind",
+                    "original", "corrected"):
             if key in item and item[key] is not None and not isinstance(item[key], str):
                 raise exc("%s[%d].%s debe ser texto." % (label, index, key))
             if isinstance(item.get(key), str) and len(item[key]) > MAX_TEXT:
                 raise exc("%s[%d].%s supera el límite de tamaño." % (label, index, key))
+        if "id" in item and item["id"] is not None:
+            _identifier(item["id"], "%s[%d].id" % (label, index), exc=exc)
+        if "decision" in item and item["decision"] is not None:
+            if item["decision"] not in observations.DECISIONS:
+                raise exc("%s[%d].decision no es válida." % (label, index))
+        for key in ("decided_at", "edited_at"):
+            if key in item and item[key] is not None:
+                _int(item[key], "%s[%d].%s" % (label, index, key),
+                     min_value=0, exc=exc)
         try:
             encoded = json.dumps(item, ensure_ascii=False)
         except (TypeError, ValueError) as error:
@@ -939,6 +970,11 @@ def validate_expected_versions(expected):
 
 def state_payload(store_obj) -> dict:
     state = store_obj.load_state()
+    for key in ("history", "pending"):
+        for review in state.get(key) or []:
+            # ``items`` se conserva tal cual (contrato anterior); ``observations``
+            # añade la lectura de citas y decisiones de RF-23.
+            review["observations"] = observations.decorate_review(review)
     versions = {
         "sessions": {row["id"]: row["version"] for row in store_obj.list_sessions()},
         "reviews": {row["id"]: row["version"] for row in store_obj.list_reviews()},
@@ -960,7 +996,19 @@ def save_state(store_obj, body) -> dict:
         expected = None
     validate_state(state)
     validate_expected_versions(expected)
-    store_obj.save_state(state, expected_versions=expected)
+    clean = dict(state)
+    for key in ("history", "pending"):
+        if isinstance(clean.get(key), list):
+            rows = []
+            for review in clean[key]:
+                if isinstance(review, dict) and isinstance(review.get("items"), list):
+                    review = dict(review)
+                    review["items"] = [
+                        observations.stored_item(item) for item in review["items"]
+                    ]
+                rows.append(review)
+            clean[key] = rows
+    store_obj.save_state(clean, expected_versions=expected)
     return state_payload(store_obj)
 
 
@@ -1001,6 +1049,118 @@ def delete_record(store_obj, data) -> dict:
     if not deleted:
         raise NotFound("no existe %s %s" % (entity, entity_id))
     return {"deleted": True, "entity": entity, "id": entity_id}
+
+
+# --- observaciones y evidencias (RF-23) ------------------------------------
+
+
+def _find_observation(store_obj, observation_key: str):
+    """Busca una observación por su id estable en todas las revisiones."""
+    for review in store_obj.list_reviews():
+        items = review.get("items")
+        if not isinstance(items, list):
+            continue
+        for index, raw in enumerate(items):
+            if not isinstance(raw, dict):
+                continue
+            current = observations.decorate_item(review, raw, index)
+            if current["id"] == observation_key:
+                return review, index, raw, current
+    return None
+
+
+def update_observation(store_obj, body: dict) -> dict:
+    """Aplica aceptar, descartar, deshacer, fallo de ASR o corrección."""
+    if not isinstance(body, dict):
+        raise InvalidObservation("El cuerpo debe ser un objeto JSON.")
+    observation_key = _identifier(body.get("id"), "id", exc=InvalidObservation)
+    if observation_key is None:
+        raise InvalidObservation("Falta el id de la observación.")
+    action = observations.normalize_action(body.get("action"))
+    if action is None and "decision" in body:
+        action = observations.normalize_action(body.get("decision"))
+    if action is None:
+        raise InvalidObservation("Acción de observación desconocida.")
+    found = _find_observation(store_obj, observation_key)
+    if found is None:
+        raise ObservationNotFound("No existe la observación %s." % observation_key)
+    review, index, _raw, current = found
+    corrected = None
+    if action == "correct":
+        value = body.get("corrected")
+        if not isinstance(value, str) or not value.strip() or len(value.strip()) > MAX_TEXT:
+            raise InvalidCorrection(
+                "Escribe un texto corregido de hasta %d caracteres." % MAX_TEXT
+            )
+        corrected = value.strip()
+    expected = body.get("expected_version")
+    if expected is not None:
+        expected = _int(expected, "expected_version", min_value=0, exc=InvalidObservation)
+    raw_items = [dict(item) if isinstance(item, dict) else item
+                 for item in (review.get("items") or [])]
+    base = observations.stored_item(raw_items[index])
+    updated = observations.apply_action(
+        base, action, corrected=corrected, now=_now_ms()
+    )
+    if current.get("id"):
+        updated["id"] = current["id"]
+    raw_items[index] = updated
+    saved = store_obj.save_review(
+        {"id": review["id"], "items": raw_items, "updated_at": _now_ms()},
+        expected_version=expected,
+    )
+    fresh = store_obj.get_review(review["id"])
+    decorated = observations.decorate_review(fresh)
+    observation = (decorated[index] if index < len(decorated)
+                   else observations.decorate_item(fresh, updated, index))
+    return {
+        "observation": observation,
+        "review_id": review["id"],
+        "review_version": saved["version"],
+        "status": saved["status"],
+    }
+
+
+def evidence_payload(store_obj) -> dict:
+    """Observaciones válidas y vigentes para el perfil y las métricas."""
+    return observations.evidence(store_obj.list_reviews(status="done"))
+
+
+def add_card(store_obj, body: dict) -> dict:
+    """Guarda una expresión en Mi inglés sin duplicarla si ya existe."""
+    if not isinstance(body, dict):
+        raise InvalidCard("El cuerpo debe ser un objeto JSON.")
+    phrase = body.get("phrase")
+    if not isinstance(phrase, str) or not phrase.strip() or len(phrase.strip()) > 500:
+        raise InvalidCard("Escribe una expresión de hasta 500 caracteres.")
+    cue = body.get("cue", "")
+    if cue is None:
+        cue = ""
+    if not isinstance(cue, str) or len(cue) > 2000:
+        raise InvalidCard("La pista debe ser texto de hasta 2000 caracteres.")
+    now = _now_ms()
+    due = body.get("due", now)
+    if due is not None:
+        due = _int(due, "due", min_value=0, exc=InvalidCard)
+    else:
+        due = now
+    data = {
+        "phrase": phrase.strip(),
+        "cue": cue.strip(),
+        "level": 0,
+        "uses": 0,
+        "due": due,
+        "created_at": now,
+        "updated_at": now,
+    }
+    if body.get("id") is not None:
+        data["id"] = _identifier(body.get("id"), "id", exc=InvalidCard)
+    result = store_obj.ensure_card(data)
+    return {
+        "card": result["card"],
+        "duplicate": result["status"] == "exists",
+        "version": result["version"],
+    }
 
 
 # --- exportación ------------------------------------------------------------

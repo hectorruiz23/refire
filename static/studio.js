@@ -267,6 +267,7 @@ function reviewToLocal(review) {
     aids: review.aids || 0, title: review.title || '', model: review.model ?? null,
     strength: review.strength || '', focus: review.focus || '', next: review.next || '',
     items: Array.isArray(review.items) ? review.items : [],
+    observations: Array.isArray(review.observations) ? review.observations : [],
     dialogue: Array.isArray(review.dialogue) ? review.dialogue : [],
     kind: review.kind || '', goal: review.goal || '', error: review.error_detail || null,
     error_code: review.error_code || null, job: review.job || null
@@ -771,24 +772,122 @@ function reviewTag(value) {
   };
   return labels[value] || '';
 }
+function categoryKey(value) {
+  const key = String(value ?? '').trim().toLowerCase().replaceAll('-', '_').replaceAll(' ', '_');
+  if (['error', 'mistake', 'correction', 'grammar', 'confirmed_error', 'falta'].includes(key)) return 'error';
+  if (['optional', 'improvement', 'optional_improvement', 'style', 'style_alternative',
+       'alternative', 'suggestion', 'mejora', 'mejora_opcional'].includes(key)) return 'optional';
+  if (['transcription', 'transcription_doubt', 'uncertain_transcription',
+       'possible_transcription_error', 'transcription_issue', 'asr', 'asr_doubt',
+       'transcripcion', 'transcripcion_dudosa', 'posible_fallo_de_transcripcion'].includes(key)) return 'transcription';
+  return 'other';
+}
+const decisionLabels = {open:'Sin revisar', accepted:'Aceptada', discarded:'Descartada',
+  asr_error:'Fallo de reconocimiento'};
+function observationView(r, c, i) {
+  const cached = r.observations?.[i];
+  if (cached && cached.id) return cached;
+  c = c && typeof c === 'object' ? c : {};
+  const quote = c.quote ?? c.said ?? '';
+  const dialogue = Array.isArray(r.dialogue) ? r.dialogue : [];
+  const rawTurn = c.turn ?? c.turn_id;
+  const explicit = rawTurn !== undefined && rawTurn !== null && typeof rawTurn !== 'boolean';
+  let turn = null, status = 'valid', ambiguous = false;
+  if (explicit) {
+    const parsed = typeof rawTurn === 'number' ? rawTurn
+      : (/^\d+$/.test(String(rawTurn).trim()) ? Number(String(rawTurn).trim()) : null);
+    if (parsed !== null && parsed >= 0 && parsed < dialogue.length) {
+      turn = parsed;
+      if (parsed % 2 === 0) status = 'invalid';
+      else if (!quote || !String(dialogue[parsed]).includes(quote)) status = 'invalid';
+    } else status = 'invalid';
+  } else if (!quote) status = 'invalid';
+  else {
+    const matches = [];
+    for (let j = 1; j < dialogue.length; j += 2) {
+      if (String(dialogue[j]).includes(quote)) matches.push(j);
+    }
+    if (matches.length === 1) turn = matches[0];
+    else if (matches.length > 1) { status = 'ambiguous'; ambiguous = true; }
+    else status = 'invalid';
+  }
+  const editedAt = Number.isFinite(c.edited_at) ? c.edited_at : null;
+  const decidedAt = Number.isFinite(c.decided_at) ? c.decided_at : null;
+  const needsReview = editedAt !== null && (decidedAt === null || editedAt > decidedAt);
+  if (status === 'valid' && needsReview) status = 'needs_review';
+  const valid = status === 'valid';
+  const decision = Object.hasOwn(decisionLabels, c.decision) ? c.decision : 'open';
+  const candidates = ambiguous ? dialogue.map((line, j) => ({turn:j, content:line}))
+    .filter(x => x.turn % 2 === 1 && quote && String(x.content).includes(quote))
+    .map(x => ({turn:x.turn, content:x.content, previous:x.turn > 0 ? dialogue[x.turn - 1] : null})) : [];
+  const previous = turn !== null && turn > 0 ? dialogue[turn - 1] : null;
+  const content = turn !== null ? dialogue[turn] : null;
+  return {
+    ...c, id: c.id || ('local-' + (r.reviewId || r.id || r.time) + '-' + i),
+    original: quote, corrected: typeof c.corrected === 'string' && c.corrected ? c.corrected : null,
+    decision, status, valid, current: valid,
+    included: valid && (decision === 'open' || decision === 'accepted'), needs_review: needsReview,
+    citation: {turn, turn_id: rawTurn, legacy: !explicit, resolved: valid && turn !== null,
+      ambiguous, valid, reason: status === 'valid' ? null : status,
+      previous, content, candidates},
+    previous
+  };
+}
+function observationStatus(obs) {
+  if (obs.status === 'ambiguous') return 'Cita antigua ambigua: la frase aparece en varios turnos. No cuenta para el perfil hasta revisarla.';
+  if (obs.status === 'invalid') return 'La cita no se encuentra en el turno actual. No cuenta para el perfil hasta revisarla.';
+  if (obs.status === 'needs_review') return 'Edición pendiente de revisar: acepta o descarta para que vuelva a contar.';
+  if (obs.decision === 'discarded') return 'Descartada: no alimenta el perfil.';
+  if (obs.decision === 'asr_error') return 'Fallo del reconocimiento: no se cuenta como error tuyo.';
+  return '';
+}
+function observationCard(r, c, i) {
+  c = c && typeof c === 'object' ? c : {};
+  const obs = observationView(r, c, i);
+  const quote = obs.original || '';
+  const better = c.better ?? c.alternative ?? '';
+  const why = c.why ?? c.explanation ?? '';
+  const category = c.category ?? c.type ?? c.kind ?? '';
+  const typeLabel = reviewTag(category) || (category ? String(category) : 'Sugerencia');
+  const phrase = c.phrase ?? '';
+  const corrected = obs.corrected || '';
+  const obsId = obs.id;
+  const citation = obs.citation || {};
+  const previous = citation.previous ?? '';
+  const turnContent = citation.content ?? '';
+  const saved = phrase && db.cards.some(card => card.phrase.toLowerCase() === String(phrase).toLowerCase());
+  const statusText = observationStatus(obs);
+  return `<div class="card observation" data-observation="${esc(obsId)}">
+    <div class="observation-head">${tag(typeLabel)}<span class="badge badge-${esc(obs.decision)}">${esc(decisionLabels[obs.decision] || obs.decision)}</span></div>
+    ${statusText ? `<p class="observation-warning" role="status">${esc(statusText)}</p>` : ''}
+    <p><small>Tipo · ${esc(typeLabel)}</small></p>
+    <p><small>Turno anterior</small></p>
+    ${previous ? `<p class="context" lang="en">${esc(previous)}</p>` : '<p class="sub">Sin turno anterior.</p>'}
+    ${turnContent ? `<p><small>Turno citado</small></p><p class="context" lang="en">${esc(turnContent)}</p>` : ''}
+    <p><small>Frase original</small></p>
+    <p lang="en"><strong>${esc(quote)}</strong></p>
+    ${corrected ? `<p><small>Texto corregido</small></p><p lang="en" class="corrected-text">${esc(corrected)}</p>` : ''}
+    <p><small>Propuesta</small></p>
+    <p lang="en"><strong>${esc(better)}</strong></p>
+    <p>${esc(why)}</p>
+    <label for="correction-${esc(obsId)}">Corregir transcripción</label>
+    <textarea id="correction-${esc(obsId)}" maxlength="4000" placeholder="Escribe lo que dijiste realmente">${esc(corrected)}</textarea>
+    <div class="actions">
+      ${button('Aceptar','observe-accept',obsId,true)}
+      ${button('Descartar','observe-discard',obsId)}
+      ${obs.decision !== 'open' || obs.needs_review ? button('Deshacer','observe-undo',obsId) : ''}
+      ${button('Marcar fallo del reconocimiento','observe-asr',obsId)}
+      ${button('Guardar corrección','observe-correct',obsId)}
+      ${phrase ? (saved ? '<span class="sub">En Mi inglés</span>' : button('Guardar «'+esc(phrase)+'»','keep',r.time+'-'+i)) : ''}
+    </div>
+  </div>`;
+}
 function review(r) {
+  const dialogue = Array.isArray(r.dialogue) ? r.dialogue : [];
   return `<article class="card">${tag(when(r.time)+' · '+r.turns+' turnos · '+r.aids+' ayudas')}
     <h3>${esc(r.title)}</h3>${r.model?tag(modelLabel(r.model)):""}<p>${esc(r.strength)}</p>
-    ${r.items.map((c,i)=>{
-      const quote = c.quote ?? c.said ?? '';
-      const better = c.better ?? c.alternative ?? '';
-      const why = c.why ?? c.explanation ?? '';
-      const category = c.category ?? c.type ?? c.kind ?? '';
-      const label = reviewTag(category);
-      const phrase = c.phrase ?? '';
-      const turn = c.turn ?? c.turn_id;
-      const meta = (label ? esc(label)+' · ' : '') + 'Dijiste'
-        + (turn !== undefined && turn !== null ? ' · turno '+esc(typeof turn === 'number' ? turn + 1 : turn) : '');
-      return `<div class="card"><small>${meta}</small><p>${esc(quote)}</p>
-      <details><summary>Intenta reformularlo y después compara</summary><p><strong>${esc(better)}</strong></p><p>${esc(why)}</p>
-      ${phrase ? button('Guardar «'+esc(phrase)+'»','keep',r.time+'-'+i) : ''}</details></div>`;
-    }).join('')}
-    ${r.dialogue ? '<details><summary>Ver conversación</summary>'+r.dialogue.map((line,i)=>'<p><b>'+(i%2?'Tú':'Interlocutor')+'</b> · '+esc(line)+'</p>').join('')+'</details>' : ''}
+    ${(r.items || []).map((c,i)=>observationCard(r,c,i)).join('')}
+    ${dialogue.length ? '<details><summary>Ver conversación ('+dialogue.length+' intervenciones)</summary><div class="dialogue review-dialogue">'+dialogue.map((line,i)=>'<p><b>'+(i%2?'Tú':'Interlocutor')+'</b> · <span lang="en">'+esc(line)+'</span></p>').join('')+'</div></details>' : ''}
     <p><b>Próximo objetivo</b> · ${esc(r.focus)}</p><p>${esc(r.next)}</p>
     <div class="actions">${button('Segundo intento','retry',r.time,true)}${button('Nueva situación','transfer',r.time)}</div></article>`;
 }
@@ -801,12 +900,18 @@ function library() {
     <div class="actions">${button('Practicar','recall',i)}${button('Editar','edit',i)}${button('Eliminar','remove',i)}</div></article>`).join('')}`;
 }
 function progress() {
-  const stats = [[db.history.length,'Conversaciones'],[db.history.reduce((n,r)=>n+r.turns,0),'Turnos completados'],[db.cards.length,'Expresiones guardadas']];
+  const allObservations = db.history.flatMap(r => (r.items || []).map((c,i)=>observationView(r,c,i)));
+  const active = allObservations.filter(o => o.included);
+  const counts = {error:0, optional:0, transcription:0, other:0};
+  for (const obs of active) counts[categoryKey(obs.category ?? obs.type ?? obs.kind)]++;
+  const stats = [[db.history.length,'Conversaciones'],[db.history.reduce((n,r)=>n+r.turns,0),'Turnos completados'],
+    [db.cards.length,'Expresiones guardadas'],[active.length,'Sugerencias vigentes']];
   const recent = db.history.slice(0,7).reverse();
   const graph = recent.map(r=>`<div class="trend"><small>${tag(r.kind || 'Práctica')}${when(r.time)}</small>
     <div><meter min="0" max="${Math.max(...recent.map(x=>x.turns))}" value="${r.turns}"></meter>
     <small>${r.turns} turnos · ${r.aids} ayudas</small></div></div>`).join('');
   return `<h1>Progreso</h1><div class="grid">${stats.map(([n,t])=>`<div class="card"><span class="num">${n}</span>${t}</div>`).join('')}</div>
+    ${active.length || allObservations.length ? `<p class="sub">Evidencias vigentes — errores: ${counts.error} · mejoras: ${counts.optional} · transcripciones: ${counts.transcription}. Las descartadas y los fallos de reconocimiento no cuentan para el perfil.</p>` : ''}
     ${graph ? '<details><summary>Últimas sesiones</summary>'+graph+'</details>' : ''}
     <div class="row"><h2>Revisiones de Sam</h2>${button('Evaluación oral','filter','Evaluación')}</div>
     <p class="sub">Compara tus respuestas en situaciones similares. Las sugerencias se basan en el texto y no certifican tu nivel.</p>
@@ -915,14 +1020,52 @@ async function custom(topic) {
 }
 async function addCard(phrase,cue) {
   if (!phrase || !cue) throw Error('Escribe la expresión y la pista.');
-  if (db.cards.some(c=>c.phrase.toLowerCase()===phrase.toLowerCase())) throw Error('Ya está en Mi inglés.');
-  const now = Date.now();
-  const card = {id:jobId(), phrase, cue, level:0, uses:0, due:now, createdAt:now, updatedAt:now};
-  await sendState({cards:[toCardState(card)]}, {onSuccess:() => {
-    card.version = versions.cards?.[card.id];
-    db.cards.push(card);
-  }});
+  const normalized = phrase.trim().toLowerCase();
+  if (db.cards.some(c=>c.phrase.toLowerCase()===normalized)) throw Error('Ya está en Mi inglés.');
+  // El servidor guarda la expresión de forma idempotente: reintentar no duplica.
+  // Si la escritura falla, esta función lanza y la sugerencia sigue disponible.
+  const result = await fetchJson('/api/studio/card', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({phrase:phrase.trim(), cue:cue.trim()})
+  });
+  const stored = cardToLocal(result.card);
+  versions.cards = versions.cards || {};
+  versions.cards[stored.id] = result.version;
+  const existing = db.cards.findIndex(c => c.id === stored.id
+    || c.phrase.toLowerCase() === stored.phrase.toLowerCase());
+  if (existing >= 0) db.cards[existing] = {...db.cards[existing], ...stored};
+  else db.cards.push(stored);
+  notice(result.duplicate ? 'Ya estaba en Mi inglés.' : 'Expresión guardada en Mi inglés.');
   go('library');
+}
+function updateObservationInLocal(result) {
+  const review = db.history.find(item =>
+    (item.reviewId || item.id) === result.review_id || item.id === result.review_id);
+  if (!review) return false;
+  review.version = result.review_version;
+  versions.reviews = versions.reviews || {};
+  versions.reviews[result.review_id] = result.review_version;
+  if (!Array.isArray(review.observations)) review.observations = [];
+  const items = Array.isArray(review.items) ? review.items : [];
+  let index = review.observations.findIndex(o => o && o.id === result.observation.id);
+  if (index < 0) index = items.findIndex(it => it && it.id === result.observation.id);
+  if (index < 0) return false;
+  review.observations[index] = result.observation;
+  review.items[index] = {...(items[index] || {}), id: result.observation.id,
+    decision: result.observation.decision, corrected: result.observation.corrected,
+    decided_at: result.observation.decided_at, edited_at: result.observation.edited_at};
+  updateLocalVersions();
+  return true;
+}
+async function observe(id, action, extra={}) {
+  const result = await fetchJson('/api/studio/observation', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({id, action, ...extra})
+  });
+  if (!updateObservationInLocal(result)) await syncReviewState();
+  notice(action === 'correct' ? 'Corrección guardada.' :
+    action === 'undo' ? 'Observación restaurada.' : 'Decisión guardada.');
+  render();
 }
 function grade(card, ok) {
   card.level = ok ? card.level+1 : 0;
@@ -1284,6 +1427,16 @@ async function act(action,id) {
     case 'transfer': return custom('New context to practise '+r.focus+' Target: '+r.items.map(i=>i.phrase).filter(Boolean).join(', '));
     case 'keep': return addCard(r.items[index].phrase,r.items[index].cue);
     case 'add': return addCard($('phrase').value.trim(),$('cue').value.trim());
+    case 'observe-accept': return observe(id,'accept');
+    case 'observe-discard': return observe(id,'discard');
+    case 'observe-undo': return observe(id,'undo');
+    case 'observe-asr': return observe(id,'recognition_error');
+    case 'observe-correct': {
+      const input = $('correction-'+id);
+      const corrected = input ? input.value.trim() : '';
+      if (!corrected) throw Error('Escribe el texto corregido.');
+      return observe(id,'correct',{corrected});
+    }
     case 'recall': return tutor(c.cue,'Recupera la expresión de memoria. Al terminar podrás comprobarla.',{target:c.phrase,hint:c.phrase});
     case 'edit': {
       const phrase=prompt('Expresión',c.phrase)?.trim();

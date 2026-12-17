@@ -58,3 +58,14 @@ fieldset{padding:0;margin:0;border:0;min-width:0}
 .trend .tag{margin-bottom:0}
 meter{width:100%;display:block}
 meter::-webkit-meter-optimum-value{background:var(--accent)}
+.observation{border-color:#dcd8ea;background:#fdfcff}
+.observation-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:8px}
+.observation-head .tag{margin-bottom:0}
+.badge{font-size:12px;font-weight:700;border-radius:20px;padding:3px 10px;background:var(--edge);color:var(--muted)}
+.badge-accepted{background:#dcf3e6;color:#1e6b43}
+.badge-discarded{background:#f7e1e5;color:#9e3046}
+.badge-asr_error{background:#fdf0d5;color:#8a5a00}
+.observation-warning{border-left:3px solid var(--accent);padding:6px 10px;background:var(--lilac);border-radius:8px;font-size:14px}
+.context{border-left:3px solid var(--edge);padding-left:10px;color:var(--muted)}
+.corrected-text{border-left:3px solid #1e6b43;padding-left:10px}
+.review-dialogue{max-height:42vh;overflow:auto;padding-right:6px}

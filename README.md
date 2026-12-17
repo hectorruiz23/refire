@@ -18,7 +18,11 @@ Al terminar, compara tu frase con la sugerencia y guarda las expresiones útiles
 el mismo objetivo en una situación distinta. Mi inglés programa repasos según tu valoración
 a 1, 3, 7, 14 y 30 días. Si necesitas ayuda vuelve a proponer la expresión tras 10 minutos.
 El contador de usos busca coincidencias textuales en escenas sin ayuda. Progreso muestra
-las conversaciones y revisiones, sin asignar niveles oficiales.
+las conversaciones y revisiones, sin asignar niveles oficiales. En cada revisión puedes ver
+la cita en contexto —tipo, frase original, turno anterior y propuesta—, corregir una
+transcripción, aceptar, descartar o deshacer una sugerencia y marcar un fallo del
+reconocimiento. Solo las observaciones válidas y vigentes cuentan para el perfil;
+guardar una expresión en Mi inglés sigue siendo un botón explícito.
 
 El estudio guarda tus conversaciones, revisiones, expresiones y preferencias en SQLite
 (`REFIRE_DATA/studio.sqlite3`), dentro del equipo. Al abrir la app por primera vez en un

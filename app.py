@@ -174,6 +174,10 @@ class Handler(BaseHTTPRequestHandler):
                 with store.open_studio() as studio_store:
                     payload = studio.state_payload(studio_store)
                 return self._json(200, {"ok": True, **payload})
+            if path == "/api/studio/evidence":
+                with store.open_studio() as studio_store:
+                    payload = studio.evidence_payload(studio_store)
+                return self._json(200, {"ok": True, **payload})
             if path == "/api/studio/export":
                 with store.open_studio() as studio_store:
                     document = studio.export_document(studio_store)
@@ -325,6 +329,16 @@ class Handler(BaseHTTPRequestHandler):
                 body = self._json_body()
                 with store.open_studio() as studio_store:
                     payload = studio.delete_record(studio_store, body)
+                return self._json(200, {"ok": True, **payload})
+            if path == "/api/studio/observation":
+                body = self._json_body()
+                with store.open_studio() as studio_store:
+                    payload = studio.update_observation(studio_store, body)
+                return self._json(200, {"ok": True, **payload})
+            if path == "/api/studio/card":
+                body = self._json_body()
+                with store.open_studio() as studio_store:
+                    payload = studio.add_card(studio_store, body)
                 return self._json(200, {"ok": True, **payload})
 
             if path == "/api/scenario":
