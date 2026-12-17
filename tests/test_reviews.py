@@ -10,7 +10,7 @@ import uuid
 from unittest.mock import patch
 
 import support
-from lib import coach, go, reviews, store
+from lib import coach, go, reviews, store, studio
 
 
 class DirectTests(unittest.TestCase):
@@ -335,6 +335,63 @@ class RecoveryTests(unittest.TestCase):
                 self.assertEqual(state["history"][0]["id"], review_id)
                 self.assertEqual(state["pending"], [])
                 self.assertEqual(db.get_session(session_one)["status"], "closed")
+
+    def test_criterion_4_old_review_opens_and_malformed_is_recoverable(self):
+        legacy = {"said": "I wait.", "better": "I'll wait.", "why": "Futuro.",
+                  "phrase": "I'll", "cue": "Later?"}
+        with review_env():
+            now = store.now_ms()
+            session_id = uuid.uuid4().hex
+            review_id = uuid.uuid4().hex
+            with store.open_studio() as db:
+                db.save_state({
+                    "sessions": [{
+                        "id": session_id, "title": "Vieja", "kind": "Trabajo",
+                        "goal": "Esperar", "status": "closed",
+                        "created_at": now, "updated_at": now,
+                        "turns": [
+                            {"author": "assistant", "content": "Ready?", "created_at": now},
+                            {"author": "user", "content": "I wait.", "created_at": now},
+                        ],
+                    }],
+                    "history": [{
+                        "id": review_id, "session_id": session_id, "status": "done",
+                        "title": "Vieja", "kind": "Trabajo", "goal": "Esperar",
+                        "model": "deepseek-v4.1-flash", "turns_count": 1, "aids": 0,
+                        "strength": "bien", "focus": "futuro", "next": "Try again",
+                        "items": [legacy], "created_at": now, "updated_at": now,
+                    }],
+                })
+            with store.open_studio() as db:
+                state = studio.state_payload(db)["state"]
+            opened = state["history"][0]
+            self.assertEqual(opened["id"], review_id)
+            self.assertEqual(opened["items"], [legacy])
+
+            key = uuid.uuid4().hex
+            payload = {"id": key, "session": session_id,
+                       "lines": ["Ready?", "I wait."], "goal": "Esperar"}
+            with patch.object(coach, "generate", return_value="not JSON") as generate:
+                reviews.submit(payload)
+                failed = final_event(key)
+                self.assertEqual(failed["state"], "failed")
+                self.assertEqual(failed["error"], "coach_format")
+                self.assertEqual(generate.call_count, 1)
+            with store.open_studio() as db:
+                state = db.load_state()
+            self.assertEqual(len(state["pending"]), 1)
+            malformed_id = state["pending"][0]["id"]
+            retry = uuid.uuid4().hex
+            with patch.object(coach, "generate", return_value=json.dumps(
+                    {"version": 2, "strength": "bien", "focus": "futuro",
+                     "next": "Try again", "items": []})) as generate:
+                reviews.submit({"id": retry, "review_id": malformed_id, "session": session_id,
+                                "lines": ["Ready?", "I wait."], "goal": "Esperar",
+                                "attempt": 2})
+                done = final_event(retry)
+            self.assertEqual(done["state"], "done")
+            self.assertEqual(done["result"]["version"], 2)
+            self.assertEqual(generate.call_count, 1)
 
     def test_criterion_4_http_400_keeps_dialogue_and_retry_creates_one_review(self):
         session, key = uuid.uuid4().hex, uuid.uuid4().hex

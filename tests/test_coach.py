@@ -61,6 +61,87 @@ class CoachTests(unittest.TestCase):
             result = coach.handle("review", {"lines": ["Ready?", "I wait", "OK"]})
         self.assertEqual(result["items"], [card])
 
+    def test_criterion_1_turn_attribution_and_assistant_quote(self):
+        lines = ["I can help you.", "I can help you.", "Let us start.", "Okay."]
+        item = {"turn": 1, "quote": "I can help you.", "category": "error",
+                "why": "Falta el auxiliar.", "better": "I can help you.",
+                "phrase": "can help", "cue": "Alguien necesita ayuda."}
+        report = {
+            "version": 2, "strength": "Bien", "focus": "Auxiliares", "next": "Try again.",
+            "items": [
+                dict(item, turn=0, quote="I can help you."),
+                dict(item, turn=0, quote="Let us start."),
+                item,
+            ],
+        }
+        with patch.object(coach, "generate", return_value=json.dumps(report)) as generate:
+            result = coach.handle("review", {"lines": lines})
+        payload = json.loads(generate.call_args.args[0][1]["content"])
+        self.assertEqual([t["author"] for t in payload["turns"]],
+                         ["assistant", "user", "assistant", "user"])
+        self.assertEqual([t["id"] for t in payload["turns"]], [0, 1, 2, 3])
+        self.assertEqual(result["version"], 2)
+        self.assertEqual(len(result["items"]), 1)
+        card = result["items"][0]
+        self.assertEqual((card["turn"], card["quote"], card["said"]),
+                         (1, "I can help you.", "I can help you."))
+
+    def test_criterion_2_long_dialogue_keeps_original_turn_numbers(self):
+        lines = []
+        for index in range(50):
+            lines.extend([f"Question {index}?", f"Answer {index}."])
+        lines[-1] = "My final answer is ready."
+        turn = len(lines) - 1
+        item = {"turn": turn, "quote": "final answer is ready", "category": "optional",
+                "why": "Más natural.", "better": "My final answer is ready.",
+                "phrase": "final answer", "cue": "Dilo en una reunión."}
+        report = {
+            "version": 2, "strength": "Bien", "focus": "Cierre", "next": "Try again.",
+            "items": [
+                dict(item, quote="invented words never said"),
+                item,
+            ],
+        }
+        with patch.object(coach, "generate", return_value=json.dumps(report)) as generate:
+            result = coach.handle("review", {"lines": lines})
+        payload = json.loads(generate.call_args.args[0][1]["content"])
+        self.assertEqual([t["id"] for t in payload["turns"]], list(range(60, 100)))
+        self.assertEqual(len(result["items"]), 1)
+        self.assertEqual(result["items"][0]["turn"], turn)
+        self.assertEqual(result["items"][0]["quote"], "final answer is ready")
+
+    def test_criterion_3_style_and_transcription_are_not_errors(self):
+        lines = ["What do you think?", "I think it works good."]
+        items = [
+            {"turn": 1, "quote": "works good", "category": "optional",
+             "why": "Más natural con adverbio.", "better": "works well",
+             "phrase": "works well", "cue": "Valora un resultado."},
+            {"turn": 1, "quote": "I think", "category": "transcription",
+             "why": "Puede faltar una palabra en la transcripción.", "better": "I think so"},
+        ]
+        report = {"version": 2, "strength": "Bien", "focus": "Precisión",
+                  "next": "Try again.", "items": items}
+        with patch.object(coach, "generate", return_value=json.dumps(report)):
+            result = coach.handle("review", {"lines": lines})
+        self.assertEqual([item["category"] for item in result["items"]],
+                         ["optional", "transcription"])
+        self.assertEqual([item["category"] for item in result["items"]
+                          if item["category"] == "error"], [])
+        self.assertNotIn("phrase", result["items"][1])
+
+    def test_old_report_and_malformed_review(self):
+        legacy = dict(said="I wait", better="I'll wait", phrase="I'll", why="futuro", cue="Later?")
+        old = {"strength": "bien", "focus": "futuro", "next": "Try again", "items": [legacy]}
+        with patch.object(coach, "generate", return_value=json.dumps(old)):
+            result = coach.handle("review", {"lines": ["Ready?", "I wait"]})
+        self.assertEqual(result["items"], [legacy])
+        self.assertEqual(result["version"], 2)
+        with patch.object(coach, "generate", return_value='{"version":2,"items":[]}') as generate:
+            with self.assertRaises(coach.Problem) as error:
+                coach.handle("review", {"lines": ["Ready?", "I wait"]})
+        self.assertEqual(error.exception.code, "coach_format")
+        self.assertEqual(generate.call_count, 1)
+
     def test_rejects_bad_dialogue(self):
         with self.assertRaises(coach.Problem) as error:
             coach.handle("reply", {"lines": ["Hi"]})

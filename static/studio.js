@@ -762,12 +762,32 @@ function chat() {
     <div class="actions">${s.lines.length>1 ? (s.target && !s.aids ? button('Terminar · Lo recordé','finish','yes',true)+button('Terminar · Necesito repasar','finish') : button('Terminar','finish','',true)) + button('Deshacer último turno','undo'):''}
     ${button('Descartar','discard')}</div></div>`;
 }
+function reviewTag(value) {
+  const labels = {
+    error: 'Error', optional: 'Mejora opcional', improvement: 'Mejora opcional',
+    alternative: 'Mejora opcional', style: 'Mejora opcional',
+    transcription: 'Transcripción dudosa', transcription_doubt: 'Transcripción dudosa',
+    uncertain_transcription: 'Transcripción dudosa'
+  };
+  return labels[value] || '';
+}
 function review(r) {
   return `<article class="card">${tag(when(r.time)+' · '+r.turns+' turnos · '+r.aids+' ayudas')}
     <h3>${esc(r.title)}</h3>${r.model?tag(modelLabel(r.model)):""}<p>${esc(r.strength)}</p>
-    ${r.items.map((c,i)=>`<div class="card"><small>Dijiste</small><p>${esc(c.said)}</p>
-    <details><summary>Intenta reformularlo y después compara</summary><p><strong>${esc(c.better)}</strong></p><p>${esc(c.why)}</p>
-    ${button('Guardar «'+esc(c.phrase)+'»','keep',r.time+'-'+i)}</details></div>`).join('')}
+    ${r.items.map((c,i)=>{
+      const quote = c.quote ?? c.said ?? '';
+      const better = c.better ?? c.alternative ?? '';
+      const why = c.why ?? c.explanation ?? '';
+      const category = c.category ?? c.type ?? c.kind ?? '';
+      const label = reviewTag(category);
+      const phrase = c.phrase ?? '';
+      const turn = c.turn ?? c.turn_id;
+      const meta = (label ? esc(label)+' · ' : '') + 'Dijiste'
+        + (turn !== undefined && turn !== null ? ' · turno '+esc(typeof turn === 'number' ? turn + 1 : turn) : '');
+      return `<div class="card"><small>${meta}</small><p>${esc(quote)}</p>
+      <details><summary>Intenta reformularlo y después compara</summary><p><strong>${esc(better)}</strong></p><p>${esc(why)}</p>
+      ${phrase ? button('Guardar «'+esc(phrase)+'»','keep',r.time+'-'+i) : ''}</details></div>`;
+    }).join('')}
     ${r.dialogue ? '<details><summary>Ver conversación</summary>'+r.dialogue.map((line,i)=>'<p><b>'+(i%2?'Tú':'Interlocutor')+'</b> · '+esc(line)+'</p>').join('')+'</details>' : ''}
     <p><b>Próximo objetivo</b> · ${esc(r.focus)}</p><p>${esc(r.next)}</p>
     <div class="actions">${button('Segundo intento','retry',r.time,true)}${button('Nueva situación','transfer',r.time)}</div></article>`;
@@ -1261,7 +1281,7 @@ async function act(action,id) {
       return;
     }
     case 'retry': return tutor(r.next,r.focus);
-    case 'transfer': return custom('New context to practise '+r.focus+' Target: '+r.items.map(i=>i.phrase).join(', '));
+    case 'transfer': return custom('New context to practise '+r.focus+' Target: '+r.items.map(i=>i.phrase).filter(Boolean).join(', '));
     case 'keep': return addCard(r.items[index].phrase,r.items[index].cue);
     case 'add': return addCard($('phrase').value.trim(),$('cue').value.trim());
     case 'recall': return tutor(c.cue,'Recupera la expresión de memoria. Al terminar podrás comprobarla.',{target:c.phrase,hint:c.phrase});
