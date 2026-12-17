@@ -302,3 +302,24 @@ meter::-webkit-meter-optimum-value{background:var(--accent)}
 .turn-references li .badge{margin-right:4px}
 .turn-references p{margin:4px 0}
 .uncertainty-note{margin:8px 0 0}
+
+/* RF-33: plan propuesto desde la conversación con Sam */
+.tutor-plan{border-color:var(--accent);background:#fdfcff}
+.tutor-plan h2{margin-top:2px}
+.tutor-plan-summary{margin:6px 0 14px}
+.tutor-plan-selected{border-top:1px solid var(--edge);padding-top:12px;margin-top:8px}
+.tutor-plan-selected h3{margin:0 0 6px}
+.tutor-plan-options{margin:14px 0 6px}
+.tutor-plan-options h3{margin:0 0 8px;font-size:16px}
+.tutor-plan-options ul{list-style:none;padding:0;margin:0;display:grid;gap:6px}
+.plan-option{border-left:3px solid var(--edge);padding:5px 10px;border-radius:0 10px 10px 0}
+.plan-option.active{border-left-color:var(--accent);background:var(--lilac)}
+.tutor-plan-budget{margin:8px 0 0}
+.tutor-plan-off{border-color:var(--edge);background:var(--paper)}
+.tutor-resume{border-color:#1e6b43;background:#f5fbf7}
+.tutor-resume h2{margin-top:2px}
+.tutor-resume-summary{margin:4px 0 12px}
+.tutor-next-block{border-top:1px dashed #bfdcc9;margin-top:12px;padding-top:12px}
+.tutor-next-block h3{margin:0 0 6px;font-size:18px}
+.tutor-home-card{border-color:var(--accent);background:#fdfcff}
+@media(max-width:720px){.tutor-plan .planner-main button,.tutor-resume .planner-main button{flex:1 1 auto}}

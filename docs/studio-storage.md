@@ -802,3 +802,51 @@ petición incluso tras reiniciar.
   propuesta sin guardarla. Errores: `422 invalid_memory`, `404 memory_not_found`.
   En Preferencias se listan los recuerdos con editar/borrar, se añaden metas o
   notas y la inferencia pide confirmación antes de guardarse.
+
+
+## Planes de práctica desde la conversación (RF-33)
+
+`lib/tutor_plan.py` interpreta peticiones de actividad o tiempo del último turno del
+alumno y construye un plan validado con `planner.build` (M5A) y el contexto acotado de
+`memory.select_for_tutor` (M7A). La respuesta hablada de Sam (`text`) viaja separada de
+los `controls` del plan; una charla normal no crea plan ni abre nada.
+
+- **Acciones permitidas del modelo**: `propose_plan` (con `minutes` e `items`),
+  `open_practice` y `recover_evidence`. El servidor solo acepta ids presentes en la
+  lista cerrada `<actions>` de candidatos disponibles que caben en el tiempo; descarta
+  tipos desconocidos, URLs, rutas, comandos y claves prohibidas. Ninguna acción del
+  modelo se ejecuta al responder: como máximo crea un plan en estado `offered`.
+  El personaje de una simulación (`tutor: false`) no recibe esta lista ni controles.
+- **Presupuesto y disponibilidad**: `minutes` se valida como entero entre 0 y 600
+  (también acepta `15 min`, `media hora` o `cuarto de hora` en el texto). Las opciones
+  del plan son acciones `scene`, `review` o actividades guiadas (`reformulate`,
+  `explain`, `quick`) cuya duración estimada no supera el presupuesto y cuya tarjeta,
+  escena o tarea existe en ese momento. `change` recorre las opciones disponibles y
+  conserva `minutes`/`budget_minutes`; si una opción desaparece, se refresca el plan
+  y se propone otra antes de iniciar.
+- **Almacén**: tablas `tutor_plans` (`id`, `session_id`, `status`, `data` JSON con
+  `minutes`, `topic`, `request`, `option_ids`, `selected_id`) y `tutor_launches`
+  (`id` determinista por `plan_id` + `option_id`, `plan_id`, `session_id`,
+  `action_id`, `status`, `data` JSON con punto de retorno, opción y destino). Se crean
+  con `CREATE TABLE IF NOT EXISTS` sin subir `SCHEMA_VERSION`; `clear_state` las vacía.
+- **Retorno idempotente**: `start` guarda primero el lanzamiento con el punto de
+  retorno a la sesión de Sam y solo después abre la actividad: práctica guiada con
+  sesión reutilizada, repaso con `attempt_id` determinista o escena con sesión
+  determinista. Repetir `start` o recargar devuelve el mismo lanzamiento y el mismo
+  recurso sin duplicar sesiones ni intentos. `postpone`/`cancel` solo cambian el estado
+  del plan; no tocan tarjetas, evidencias ni revisiones. `resume` vuelve a poner la
+  sesión de tutor como abierta más reciente y devuelve el resumen derivado del
+  resultado (`completed`, `cancelled`, `missing`) más el `next_block` disponible.
+- **HTTP**: `GET /api/studio/tutor-plan?session_id=…` (alias `/api/studio/plan`)
+  devuelve `plan`, `resume`, `controls`, `session_id`. `POST /api/studio/tutor-plan`
+  acepta `action: propose|change|start|postpone|cancel|resume` con
+  `plan_id`/`option_id`/`session_id`/`minutes`/`topic`/`request`/`option_ids`.
+  Errores: `400 invalid_plan_action`/`invalid_query`, `404 plan_not_found`/
+  `session_not_found`, `409 plan_closed`, `422 invalid_plan`/`invalid_plan_option`/
+  `activity_unavailable`/`invalid_plan_action`. `GET /api/studio/state` incluye
+  `tutor` con el plan activo y el resumen de retorno de la conversación abierta.
+- **Interfaz**: el chat de Sam muestra el plan como tarjeta separada del diálogo con
+  Iniciar, Cambiar y Posponer, opciones con su duración y presupuesto visible, y el
+  resumen «Al volver con Sam» con Siguiente bloque. En Hoy aparece «Volver a Sam» si
+  la conversación quedó en pausa; Progreso/Practicar conservan el diálogo. Las pruebas
+  están en `tests/test_rf33.py`.

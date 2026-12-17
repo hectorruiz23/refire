@@ -5,7 +5,7 @@ import time
 import threading
 from functools import lru_cache
 
-from . import agent, config, go, memory, patterns, talk
+from . import agent, config, go, memory, patterns, talk, tutor_plan
 from .go import Problem
 
 _audio_lock = threading.Lock()
@@ -419,7 +419,7 @@ def _bounded_turns(turns, budget=MAX_CONVERSATION_CHARS):
     return kept
 
 
-def handle(action, data):
+def handle(action, data, store_obj=None):
     if action == "models":
         direct = bool(go.key()) and agent.agent_mode() != "fixture"
         return {"review_model": go.REVIEW_MODEL, "models": go.MODELS if direct else {}, "default": go.DEFAULT if direct else None,
@@ -488,6 +488,7 @@ def handle(action, data):
     turns = [{"role": "user" if i % 2 else "assistant",
               "content": field({"line": line}, "line", 4000)}
              for i, line in enumerate(lines)]
+    prepared = None
     if action == "help":
         prompt = "Suggest a short English phrase and Spanish gloss to help the learner reply. No roleplay."
         turns = [{"role": "user", "content": json.dumps([turns[-3:], field(data, "question")])}]
@@ -495,6 +496,10 @@ def handle(action, data):
         if len(lines) % 2:
             raise Problem("missing_reply", "Falta tu intervención.")
         tutor = bool(data.get("tutor"))
+        if action == "reply" and tutor and store_obj is not None:
+            prepared = tutor_plan.prepare_reply(
+                store_obj, data, turns[-1]["content"] if turns else ""
+            )
         selected = data.get("memory") if tutor and isinstance(data.get("memory"), dict) else None
         if selected is not None:
             prompt = (TUTOR_BASE + "\n" + memory.INSTRUCTIONS +
@@ -503,11 +508,23 @@ def handle(action, data):
             prompt = (TUTOR + field(data, "notes", 3000) if tutor
                       else ACTOR + field(data, "role"))
         prompt += "\n" + pacing(data.get("kind"), len(turns) // 2)
+        if prepared and prepared.get("instructions"):
+            prompt += "\n" + prepared["instructions"]
         if len(turns) > 24:
             turns = turns[:2] + turns[-22:]
         turns = _bounded_turns(turns)
     start = time.monotonic()
     answer = generate([{"role": "system", "content": prompt}] + turns, model, session)
+    parsed_actions = []
+    rejected_actions = 0
+    if action == "reply" and prepared is not None:
+        parsed = tutor_plan.parse_reply(answer, prepared)
+        if parsed.get("text"):
+            answer = parsed["text"]
+        elif parsed.get("actions"):
+            answer = "Here's a plan for you."
+        parsed_actions = parsed.get("actions") or []
+        rejected_actions = int(parsed.get("rejected") or 0)
     references = []
     uncertainty = None
     if action == "reply" and isinstance(data.get("memory"), dict) and data.get("tutor"):
@@ -517,4 +534,14 @@ def handle(action, data):
     if action == "reply" and data.get("tutor"):
         result["references"] = references
         result["uncertainty"] = uncertainty
+        plan_doc = None
+        if prepared is not None:
+            plan_doc = tutor_plan.attach_plan(
+                store_obj, data, prepared, parsed_actions,
+                turn_index=max(0, len(lines) // 2),
+            )
+        result["plan"] = plan_doc
+        result["controls"] = (plan_doc or {}).get("controls") or []
+        if rejected_actions:
+            result["rejected_actions"] = rejected_actions
     return result

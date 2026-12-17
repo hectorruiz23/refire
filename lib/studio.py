@@ -11,7 +11,7 @@ import json
 import time
 from collections import OrderedDict
 
-from . import evidence, memory, observations, oral_reference, planner, practice, progress, recall, recurrence, store, transfer
+from . import evidence, memory, observations, oral_reference, planner, practice, progress, recall, recurrence, store, transfer, tutor_plan
 
 MAX_TEXT = 4000
 MAX_LONG_TEXT = 10000
@@ -1288,7 +1288,8 @@ def state_payload(store_obj) -> dict:
             "transfers": transfer_doc.get("transfers", []),
             "second_attempts": transfer_doc.get("second_attempts", []),
             "attempts": transfer_doc.get("attempts", []),
-            "review_links": transfer_doc.get("review_links", {})}
+            "review_links": transfer_doc.get("review_links", {}),
+            "tutor": tutor_plan.state_document(store_obj)}
 
 
 def _incoming_sessions(state):
