@@ -51,7 +51,16 @@ rúbrica `rf-36.1` documenta indicadores observables B2/C1 basados en la tabla 3
 MCER. Cada nivel y juicio enlaza una muestra con cita textual exacta: se rechazan las
 citas inventadas o los niveles sin evidencia. Una respuesta escrita deja la fluidez
 oral sin medir; la fluidez solo usa mediciones acústicas locales válidas (M8B) y no
-se infiere del texto ni certifica nivel. En cada revisión
+se infiere del texto ni certifica nivel. Cuando quieras puedes repetir la evaluación
+desde Progreso sin perder la referencia anterior: se combinan una tarea comparable y
+otra inédita de la misma función, con la misma dificultad, rúbrica y modalidad. La
+comparación por dimensión alinea las citas de ambas evaluaciones, distingue avance,
+evidencia contradictoria y falta de comparabilidad, explica las diferencias en el uso
+de ayudas y propone un siguiente objetivo orientativo con referencias que abre una
+práctica existente. Si cambia la rúbrica o el tipo de actividad, avisa de la limitación
+en vez de calcular una diferencia engañosa; el historial queda fechado con la versión
+de su rúbrica y sigue disponible aunque una referencia sea parcial, no tenga audio o
+el modelo no responda. La invitación no interrumpe una conversación y puedes aplazarla. En cada revisión
 puedes ver la cita en contexto —tipo, frase original, turno anterior y propuesta—,
 corregir una transcripción, aceptar, descartar o deshacer una sugerencia y marcar un
 fallo del reconocimiento. Solo las observaciones válidas y vigentes cuentan para el
@@ -254,7 +263,7 @@ lib/patterns.py        enum cerrado de patrones
 lib/srs.py             mazo, repetición espaciada, agregados por patrón
 lib/planner.py         planificador determinista de la siguiente práctica (RF-27)
 lib/planner_policy.py  política de prioridad, duraciones y desempates de RF-27
-lib/oral_reference.py  referencia oral inicial opcional y rúbrica MCER (RF-36)
+lib/oral_reference.py  referencia oral inicial, repetición y comparación (RF-36/RF-37)
 lib/recall.py          recuperación con pistas graduadas y calendario de Mi inglés (RF-29)
 lib/audio.py           multipart + faster-whisper opcional + pausas en WAV
 lib/speech.py          medición local del habla: voz, pausas y ritmo (docs/speech-metrics.md)

@@ -1,4 +1,4 @@
-"""RF-36: referencia oral inicial opcional desde Progreso.
+"""RF-36/RF-37: referencia oral inicial, repetición y comparación por dimensión.
 
 La evaluación es opcional y se puede completar en varias sesiones. Define cinco
 consignas reproducibles (entrevista, narración, explicación técnica, negociación
@@ -21,12 +21,17 @@ import hashlib
 import re
 import time
 import unicodedata
+import urllib.parse
 import uuid
+from datetime import datetime, timezone
 
-from . import coach, go, speech, store
+from . import coach, go, planner, speech, store
 
 RUBRIC_ID = "cefr-table3"
 RUBRIC_VERSION = "rf-36.1"
+DIFFICULTY = "B2"
+TASK_MODALITY = "spoken"
+TASK_MODALITIES = ("spoken", "written")
 RUBRIC_TABLE = "Table 3"
 RUBRIC_SOURCE = (
     "Consejo de Europa, Marco Común Europeo de Referencia para las lenguas "
@@ -221,6 +226,12 @@ _RUBRIC_DIMENSIONS = {
 }
 
 
+def _compatibility_key(function, difficulty, rubric_id, rubric_version, modality) -> str:
+    return "|".join(str(part or "") for part in (
+        function, difficulty, rubric_id, rubric_version, modality,
+    ))
+
+
 def _build_tasks():
     definitions = [
         {
@@ -317,10 +328,90 @@ def _build_tasks():
         item["prompt_hash"] = hashlib.sha256(core.encode("utf-8")).hexdigest()[:16]
         item["rubric_id"] = RUBRIC_ID
         item["rubric_version"] = RUBRIC_VERSION
+        # RF-37: cada tarea declara qué comparte con las demás para decidir si
+        # una repetición es comparable (función, dificultad, rúbrica y modalidad).
+        item["function"] = item["key"]
+        item["difficulty"] = DIFFICULTY
+        item["modality"] = TASK_MODALITY
+        item["modality_family"] = TASK_MODALITY
+        item["modalities"] = list(TASK_MODALITIES)
+        item["variant"] = "base"
+        item["unseen"] = False
+        item["comparable"] = True
+        item["compatibility_key"] = _compatibility_key(
+            item["function"], item["difficulty"], item["rubric_id"],
+            item["rubric_version"], item["modality"],
+        )
     return tuple(definitions)
 
 
+# Variantes inéditas por función (RF-37): misma función, dificultad, rúbrica y
+# modalidad que la consigna base, con un texto distinto para no medir memoria.
+_UNSEEN_PROMPTS = {
+    "interview": (
+        "Spontaneous conversation (team meeting). Answer the facilitator's three "
+        "questions in English as if you were taking part in a team meeting: "
+        "(1) Tell me about a time you had to change your plan at short notice. "
+        "(2) How did you decide what to do first? (3) What result did you get? "
+        "Respond naturally and develop each answer; do not prepare a script."
+    ),
+    "narration": (
+        "Tell a true story in English about a journey or an event that did not go "
+        "as planned and how you adapted. Narrate the beginning, what happened next "
+        "and how it ended. Include how you felt and why it mattered."
+    ),
+    "explanation": (
+        "Technical explanation. Explain a process you know well to someone who "
+        "will have to use it without you. Describe the goal, the steps in order, "
+        "one common failure and how to recover from it, and explain why it matters."
+    ),
+    "negotiation": (
+        "Negotiation. Your manager asks you to take on an urgent task while your "
+        "current work is already committed. Negotiate a realistic plan in English: "
+        "explain the trade-off, propose options and reach an agreement."
+    ),
+    "debate": (
+        "Defend a position. Some people say online meetings should replace most "
+        "work travel. State your position in English, give two reasons with "
+        "examples and respond to one counterargument."
+    ),
+}
+
+
+def _build_unseen_tasks():
+    items = []
+    for base in TASKS:
+        prompt = _UNSEEN_PROMPTS[base["key"]]
+        objective = base["objective"]
+        item = copy.deepcopy(base)
+        key = "%s_unseen" % base["key"]
+        core = "%s\n%s\n%s" % (prompt, objective, RUBRIC_VERSION)
+        item.update({
+            "id": key,
+            "key": key,
+            "task_id": key,
+            "function": base["key"],
+            "task_type": base["task_type"],
+            "kind": base["kind"],
+            "label": base.get("label", "") + " · Tarea inédita",
+            "prompt": prompt,
+            "objective": objective,
+            "prompt_id": "rf37:%s:unseen:v1" % base["key"],
+            "prompt_hash": hashlib.sha256(core.encode("utf-8")).hexdigest()[:16],
+            "variant": "unseen",
+            "unseen": True,
+            "comparable": False,
+        })
+        item["compatibility_key"] = _compatibility_key(
+            item["function"], item["difficulty"], item["rubric_id"],
+            item["rubric_version"], item["modality"],
+        )
+        items.append(item)
+    return tuple(items)
+
+
 TASKS = _build_tasks()
+UNSEEN_TASKS = _build_unseen_tasks()
 
 
 class OralReferenceError(Exception):
@@ -390,11 +481,129 @@ def task_catalog() -> list[dict]:
     return copy.deepcopy(list(TASKS))
 
 
+def unseen_task_catalog() -> list[dict]:
+    """Variantes inéditas para la misma función (RF-37)."""
+    return copy.deepcopy(list(UNSEEN_TASKS))
+
+
 def _task_definition(key):
     for item in TASKS:
         if item["key"] == key:
             return item
     return None
+
+
+def _unseen_task_definition(key):
+    wanted = _normalize(key)
+    for item in UNSEEN_TASKS:
+        if _normalize(item["key"]) == wanted or _normalize(item["function"]) == wanted:
+            return item
+    return None
+
+
+def _any_task_definition(key):
+    return _task_definition(key) or _unseen_task_definition(key)
+
+
+def _canonical_function(value):
+    name = _normalize(value)
+    if not name:
+        return None
+    aliases = {
+        "interview": "interview", "entrevista": "interview",
+        "narration": "narration", "narrative": "narration",
+        "narracion": "narration", "story": "narration",
+        "explanation": "explanation", "explicacion": "explanation",
+        "technical": "explanation",
+        "negotiation": "negotiation", "negociacion": "negotiation",
+        "debate": "debate", "discussion": "debate",
+        "defensa de una postura": "debate",
+    }
+    direct = aliases.get(name)
+    if direct:
+        return direct
+    for suffix in ("_unseen", "-unseen", ":unseen", " unseen", " inedita", " inédita"):
+        if name.endswith(suffix):
+            base = name[:-len(suffix)].strip()
+            return aliases.get(base)
+    for item in TASKS:
+        if name == _normalize(item["key"]) or name == _normalize(item["title"]) \
+                or name == _normalize(item.get("label")):
+            return item["key"]
+    return None
+
+
+def _task_function(task) -> str:
+    if not isinstance(task, dict):
+        return ""
+    value = task.get("function") or task.get("task_type") or task.get("key")
+    return _canonical_function(value) or _normalize(value)
+
+
+def _is_unseen_task(task) -> bool:
+    if not isinstance(task, dict):
+        return False
+    key = _normalize(task.get("key") or task.get("id") or task.get("task_id"))
+    return bool(task.get("unseen") or task.get("variant") == "unseen"
+                or key.endswith("_unseen") or key.endswith("-unseen"))
+
+
+def _task_public_metadata(task) -> dict:
+    task = task if isinstance(task, dict) else {}
+    function = _task_function(task) or _normalize(task.get("key"))
+    difficulty = task.get("difficulty") or DIFFICULTY
+    rubric_id = task.get("rubric_id") or RUBRIC_ID
+    rubric_version = task.get("rubric_version") or RUBRIC_VERSION
+    modality_family = (task.get("modality_family") or task.get("modality_expected")
+                       or task.get("modality") or TASK_MODALITY)
+    actual_modality = task.get("modality") or modality_family
+    unseen = _is_unseen_task(task)
+    variant = task.get("variant") or ("unseen" if unseen else "base")
+    return {
+        "function": function,
+        "task_type": task.get("task_type") or function,
+        "difficulty": difficulty,
+        "modality_family": modality_family,
+        "modality_expected": modality_family,
+        "rubric_id": rubric_id,
+        "rubric_version": rubric_version,
+        "variant": variant,
+        "unseen": bool(unseen),
+        "comparable": bool(task.get("comparable", not unseen)),
+        "task_role": "unseen" if unseen else ("comparable" if variant == "comparable" else "base"),
+        "compatibility_key": task.get("compatibility_key") or _compatibility_key(
+            function, difficulty, rubric_id, rubric_version, modality_family,
+        ),
+        "shares": {
+            "difficulty": difficulty,
+            "rubric_id": rubric_id,
+            "rubric_version": rubric_version,
+            "modality": actual_modality,
+        },
+    }
+
+
+def _task_defaults(definition, key=None):
+    key = key or definition.get("key")
+    task = copy.deepcopy(definition)
+    task.update({
+        "id": key,
+        "task_id": key,
+        "key": key,
+        "status": "pending",
+        "response": "",
+        "sample": None,
+        "feedback": [],
+        "spoken": False,
+        "modality": definition.get("modality_family", ""),
+        "aids": 0,
+        "aids_used": False,
+        "error_code": None,
+        "error_detail": None,
+        "answered_at": None,
+    })
+    task.update(_task_public_metadata({**definition, **task}))
+    return task
 
 
 def _canonical_dimension(value):
@@ -502,25 +711,42 @@ def _ensure_tasks(record):
     if not isinstance(record, dict):
         return record
     existing = _tasks_by_key(record)
+    repeat_like = bool(
+        record.get("kind") in ("oral_repeat", "oral_reference_repeat", "repeat")
+        or record.get("repeat_of") or record.get("reference_evaluation_id")
+        or record.get("previous_evaluation_id")
+    )
+    if repeat_like and record.get("tasks"):
+        tasks = []
+        for saved in record.get("tasks") or []:
+            if not isinstance(saved, dict):
+                continue
+            key = saved.get("key") or saved.get("id") or saved.get("task_id")
+            if not key:
+                continue
+            definition = (_task_definition(key) or _unseen_task_definition(key)
+                          or _task_definition(saved.get("function") or saved.get("task_type"))
+                          or _unseen_task_definition(saved.get("function") or saved.get("task_type"))
+                          or {})
+            task = _task_defaults(definition, key) if definition else copy.deepcopy(saved)
+            task.update(saved)
+            task["key"] = key
+            task["id"] = key
+            task["task_id"] = key
+            if task.get("status") not in ("pending", "answered", "evaluated", "skipped",
+                                          "failed"):
+                task["status"] = "pending"
+            if not isinstance(task.get("feedback"), list):
+                task["feedback"] = []
+            task.update(_task_public_metadata(task))
+            tasks.append(task)
+        record["tasks"] = tasks
+        return record
     tasks = []
+    seen = set()
     for definition in TASKS:
-        task = copy.deepcopy(definition)
-        task.update({
-            "id": definition["key"],
-            "task_id": definition["key"],
-            "status": "pending",
-            "response": "",
-            "sample": None,
-            "feedback": [],
-            "spoken": False,
-            "modality": "",
-            "aids": 0,
-            "aids_used": False,
-            "error_code": None,
-            "error_detail": None,
-            "answered_at": None,
-        })
         saved = existing.get(definition["key"])
+        task = _task_defaults(definition)
         if isinstance(saved, dict):
             task.update(saved)
             task["key"] = definition["key"]
@@ -531,21 +757,36 @@ def _ensure_tasks(record):
                 task["status"] = "pending"
             if not isinstance(task.get("feedback"), list):
                 task["feedback"] = []
+        task.update(_task_public_metadata(task))
+        tasks.append(task)
+        seen.add(definition["key"])
+    # Conserva tareas de repetición que ya vivieran en el registro.
+    for key, saved in existing.items():
+        if key in seen or not isinstance(saved, dict):
+            continue
+        definition = _task_definition(key) or _unseen_task_definition(key)
+        task = _task_defaults(definition, key) if definition else copy.deepcopy(saved)
+        task.update(saved)
+        task["key"] = key
+        task["id"] = key
+        task["task_id"] = key
+        task.update(_task_public_metadata(task))
         tasks.append(task)
     record["tasks"] = tasks
     return record
 
 
-def _new_record(evaluation_id=None, now=None):
+def _new_record(evaluation_id=None, now=None, *, kind="oral_reference",
+                tasks=None, extra=None):
     stamp = now if now is not None else _now_ms()
     evaluation_id = evaluation_id or uuid.uuid4().hex
     record = {
         "id": evaluation_id,
-        "kind": "oral_reference",
+        "kind": kind,
         "status": "in_progress",
         "rubric_id": RUBRIC_ID,
         "rubric_version": RUBRIC_VERSION,
-        "tasks": [],
+        "tasks": tasks if tasks is not None else [],
         "assessment": None,
         "feedback": [],
         "error_code": None,
@@ -554,7 +795,117 @@ def _new_record(evaluation_id=None, now=None):
         "updated_at": stamp,
         "version": 0,
     }
+    if extra:
+        record.update(extra)
+    if tasks is None:
+        return _ensure_tasks(record)
     return _ensure_tasks(record)
+
+
+def _repeat_tasks(reference, function_key, *, now=None):
+    """Par comparable + inédita para la misma función (RF-37)."""
+    base = _task_definition(function_key)
+    if base is None:
+        _fail("invalid_task", "No existe la función oral %s." % function_key, status=422)
+    ref_tasks = [task for task in (reference.get("tasks") or [])
+                 if isinstance(task, dict)]
+    ref_task = None
+    for task in ref_tasks:
+        if _is_unseen_task(task):
+            continue
+        if _task_function(task) == function_key:
+            ref_task = task
+            break
+    if ref_task is None:
+        for task in ref_tasks:
+            if _task_function(task) == function_key:
+                ref_task = task
+                break
+    title = (ref_task or {}).get("title") or base["title"]
+    label = (ref_task or {}).get("label") or base.get("label", "")
+    prompt = (ref_task or {}).get("prompt") or base["prompt"]
+    objective = (ref_task or {}).get("objective") or base["objective"]
+    prompt_id = (ref_task or {}).get("prompt_id") or base["prompt_id"]
+    prompt_hash = (ref_task or {}).get("prompt_hash") or base["prompt_hash"]
+    difficulty = (ref_task or {}).get("difficulty") or DIFFICULTY
+    modality = ((ref_task or {}).get("modality_family")
+                or (ref_task or {}).get("modality_expected") or TASK_MODALITY)
+    comparable = copy.deepcopy(base)
+    comparable.update({
+        "id": function_key,
+        "key": function_key,
+        "task_id": function_key,
+        "function": function_key,
+        "task_type": base["task_type"],
+        "kind": base["kind"],
+        "title": title,
+        "label": label,
+        "prompt": prompt,
+        "objective": objective,
+        "prompt_id": prompt_id,
+        "prompt_hash": prompt_hash,
+        "difficulty": difficulty,
+        "modality": modality,
+        "modality_family": modality,
+        "modality_expected": modality,
+        "variant": "comparable",
+        "unseen": False,
+        "comparable": True,
+        "task_role": "comparable",
+        "source_evaluation_id": reference.get("id"),
+        "source_task_id": function_key,
+        "rubric_id": RUBRIC_ID,
+        "rubric_version": RUBRIC_VERSION,
+    })
+    unseen_definition = _unseen_task_definition(function_key)
+    unseen = copy.deepcopy(unseen_definition)
+    unseen.update({
+        "id": unseen_definition["key"],
+        "key": unseen_definition["key"],
+        "task_id": unseen_definition["key"],
+        "function": function_key,
+        "task_type": base["task_type"],
+        "kind": base["kind"],
+        "difficulty": difficulty,
+        "modality": modality,
+        "modality_family": modality,
+        "modality_expected": modality,
+        "variant": "unseen",
+        "unseen": True,
+        "comparable": False,
+        "task_role": "unseen",
+        "source_evaluation_id": reference.get("id"),
+        "source_task_id": function_key,
+        "rubric_id": RUBRIC_ID,
+        "rubric_version": RUBRIC_VERSION,
+    })
+    tasks = []
+    for definition in (comparable, unseen):
+        task = _task_defaults(definition)
+        task.update(definition)
+        task.update(_task_public_metadata(task))
+        tasks.append(task)
+    return tasks
+
+
+def _new_repeat_record(reference, function_key, *, now=None):
+    stamp = now if now is not None else _now_ms()
+    tasks = _repeat_tasks(reference, function_key, now=stamp)
+    extra = {
+        "kind": "oral_repeat",
+        "reference_evaluation_id": reference.get("id"),
+        "previous_evaluation_id": reference.get("id"),
+        "repeat_of": reference.get("id"),
+        "function": function_key,
+        "task_type": function_key,
+        "difficulty": DIFFICULTY,
+        "modality": TASK_MODALITY,
+        "rubric_id": RUBRIC_ID,
+        "rubric_version": RUBRIC_VERSION,
+        "reference_date": reference.get("updated_at") or reference.get("created_at"),
+        "reference_rubric_version": reference.get("rubric_version") or RUBRIC_VERSION,
+    }
+    return _new_record(kind="oral_repeat", tasks=tasks, extra=extra, now=stamp)
 
 
 def _sample_id(evaluation_id, task_key):
@@ -578,12 +929,21 @@ def _make_sample(evaluation_id, task, text, *, spoken, aids, speech_measurement=
     audio_measured = bool(
         clean and clean.get("valid") is True and clean.get("quality") == "ok"
     )
+    meta = _task_public_metadata(task)
     return {
         "id": sample_id,
         "sample_id": sample_id,
+        "evaluation_id": evaluation_id,
         "task_id": key,
         "task_key": key,
         "task_title": task.get("title", ""),
+        "task_function": meta["function"],
+        "task_type": meta["task_type"],
+        "task_variant": meta["variant"],
+        "unseen": meta["unseen"],
+        "difficulty": meta["difficulty"],
+        "rubric_id": meta["rubric_id"],
+        "rubric_version": meta["rubric_version"],
         "text": text,
         "word_count": speech.word_count(text),
         "spoken": bool(spoken),
@@ -674,9 +1034,17 @@ def _citation(item, dim_key, level, samples_by_task, index):
     citation = {
         "id": sample.get("sample_id") or sample.get("id"),
         "sample_id": sample.get("sample_id") or sample.get("id"),
+        "evaluation_id": sample.get("evaluation_id"),
         "task_id": task_key,
         "task_key": task_key,
         "task_title": sample.get("task_title") or task_key,
+        "task_function": sample.get("task_function") or sample.get("task_type") or task_key,
+        "task_type": sample.get("task_type") or task_key,
+        "task_variant": sample.get("task_variant") or "",
+        "unseen": bool(sample.get("unseen")),
+        "difficulty": sample.get("difficulty"),
+        "rubric_id": sample.get("rubric_id"),
+        "rubric_version": sample.get("rubric_version"),
         "quote": quote,
         "valid": True,
         "modality": sample.get("modality", ""),
@@ -747,13 +1115,22 @@ def _placeholder_dimension(key, *, reason="Sin evaluación todavía.", status=No
     }
 
 
+def _record_task_keys(record):
+    if isinstance(record, dict):
+        keys = [task.get("key") for task in record.get("tasks") or []
+                if isinstance(task, dict) and task.get("key")]
+        if keys:
+            return keys
+    return [task["key"] for task in TASKS]
+
+
 def _dimension_required_tasks(record):
     skipped = set()
     if isinstance(record, dict):
         for task in record.get("tasks") or []:
             if task.get("status") == "skipped":
                 skipped.add(task.get("key"))
-    return [key for key in (task["key"] for task in TASKS) if key not in skipped]
+    return [key for key in _record_task_keys(record) if key not in skipped]
 
 
 def _confidence_for(key, level, citations, samples_by_task, record, evaluator_conf,
@@ -786,7 +1163,7 @@ def _confidence_for(key, level, citations, samples_by_task, record, evaluator_co
     sample_values = list(samples_by_task.values())
     total_words = sum(int(sample.get("word_count") or 0) for sample in sample_values)
     sample_count = len(sample_values)
-    total_tasks = len(TASKS)
+    total_tasks = len(_record_task_keys(record))
     skipped = total_tasks - len(_dimension_required_tasks(record))
     aids_count = sum(1 for sample in sample_values if sample.get("aids"))
     acoustic_count = sum(1 for sample in sample_values if sample.get("audio_measured"))
@@ -1095,7 +1472,7 @@ def validate_assessment(raw, samples_by_task, *, record=None):
     if isinstance(record, dict):
         skipped = sum(1 for task in record.get("tasks") or []
                       if task.get("status") == "skipped")
-    missing_count = max(0, len(TASKS) - len(samples_by_task) - skipped)
+    missing_count = max(0, len(_record_task_keys(record)) - len(samples_by_task) - skipped)
     parsed = {}
     for entry in entries:
         if not isinstance(entry, dict):
@@ -1377,7 +1754,7 @@ def _attach_assessment(store_obj, record, assessment):
             unresolved += 1
     record["status"] = "completed" if evaluated and not unresolved else "in_progress"
     saved = _persist(store_obj, record)
-    return build_view(saved, evaluation_count=_evaluation_count(store_obj))
+    return _document(store_obj, saved)
 
 
 def _evaluate_and_persist(store_obj, record, evaluator=None):
@@ -1397,7 +1774,7 @@ def _evaluate_and_persist(store_obj, record, evaluator=None):
                 task["error_detail"] = None
         try:
             saved = _persist(store_obj, record)
-            doc = build_view(saved, evaluation_count=_evaluation_count(store_obj))
+            doc = _document(store_obj, saved)
             exc.extra = {**exc.extra, "oral_reference": doc}
         except Exception:  # noqa: BLE001 - conserva el error original
             pass
@@ -1463,25 +1840,36 @@ def _completed_tasks(record):
 
 
 def _public_task(task, *, hide_sample=False):
+    meta = _task_public_metadata(task)
     item = {
         "id": task.get("key"),
         "key": task.get("key"),
         "task_id": task.get("key"),
         "kind": task.get("kind"),
-        "task_type": task.get("task_type"),
+        "task_type": task.get("task_type") or meta["task_type"],
+        "function": meta["function"],
         "title": task.get("title", ""),
         "label": task.get("label", ""),
         "prompt": task.get("prompt", ""),
         "prompt_id": task.get("prompt_id"),
         "prompt_hash": task.get("prompt_hash"),
         "objective": task.get("objective", ""),
-        "rubric_id": task.get("rubric_id", RUBRIC_ID),
-        "rubric_version": task.get("rubric_version", RUBRIC_VERSION),
+        "rubric_id": meta["rubric_id"],
+        "rubric_version": meta["rubric_version"],
+        "difficulty": meta["difficulty"],
+        "modality": task.get("modality") or meta["modality_expected"],
+        "modality_family": meta["modality_family"],
+        "modality_expected": meta["modality_expected"],
+        "variant": meta["variant"],
+        "unseen": meta["unseen"],
+        "comparable": meta["comparable"],
+        "task_role": meta["task_role"],
+        "compatibility_key": meta["compatibility_key"],
+        "shares": meta["shares"],
         "status": task.get("status", "pending"),
         "aids": int(task.get("aids") or 0),
         "aids_used": bool(task.get("aids_used")),
         "spoken": bool(task.get("spoken")),
-        "modality": task.get("modality") or "",
         "response": "",
         "sample": None,
         "feedback": [],
@@ -1509,12 +1897,18 @@ def _unmeasured_fluency_dimension():
 
 def build_view(record=None, *, evaluation_count=0):
     """Vista pública de la evaluación: tareas, faltantes, dimensiones y enlaces."""
+    record_rubric_id = (
+        (record or {}).get("rubric_id") if isinstance(record, dict) else None
+    ) or RUBRIC_ID
+    record_rubric_version = (
+        (record or {}).get("rubric_version") if isinstance(record, dict) else None
+    ) or RUBRIC_VERSION
     base = {
         "available": True,
         "optional": True,
         "available_from": "progress",
-        "rubric_id": RUBRIC_ID,
-        "rubric_version": RUBRIC_VERSION,
+        "rubric_id": record_rubric_id,
+        "rubric_version": record_rubric_version,
         "rubric": rubric_document(),
         "limits": " ".join(COMMON_LIMITS),
         "limit_notes": list(COMMON_LIMITS),
@@ -1529,11 +1923,11 @@ def build_view(record=None, *, evaluation_count=0):
     if record is None:
         tasks = []
         for definition in TASKS:
-            placeholder = copy.deepcopy(definition)
+            placeholder = _task_defaults(definition)
             placeholder.update({
                 "id": definition["key"], "task_id": definition["key"],
                 "status": "pending", "aids": 0, "aids_used": False,
-                "spoken": False, "modality": "", "response": "",
+                "spoken": False, "response": "",
                 "sample": None, "feedback": [],
             })
             tasks.append(placeholder)
@@ -1660,6 +2054,1610 @@ def build_view(record=None, *, evaluation_count=0):
     return base
 
 
+
+# ---------------------------------------------------------------------------
+# RF-37: repetición, comparación por dimensión e historial fechado
+# ---------------------------------------------------------------------------
+
+STATUS_LABELS = {
+    "progress": "Avance",
+    "regression": "Retroceso",
+    "stable": "Sin cambio",
+    "contradictory_evidence": "Evidencia contradictoria",
+    "not_comparable": "Sin comparabilidad",
+    "insufficient_evidence": "Muestra insuficiente",
+    "incomplete": "Evaluación incompleta",
+}
+
+ORIENTATION_NOTE = (
+    "La comparación es orientativa: depende de las muestras guardadas, la "
+    "modalidad, las ayudas y la versión de la rúbrica; no certifica un nivel "
+    "oficial ni generaliza a otras situaciones."
+)
+
+DIMENSION_GUIDANCE = {
+    "repertoire": "amplía formulaciones y conectores con ejemplos concretos",
+    "precision": "revisa los errores citados y autocorrige antes de cerrar la idea",
+    "fluency": "encadena frases con pausas más cortas y una medición acústica válida",
+    "interaction": "responde a todas las partes de la consigna y justifica con razones",
+    "coherence": "ordena inicio, desarrollo y cierre con conectores claros",
+}
+
+FUNCTION_SCENE_KINDS = {
+    "interview": ("Entrevista", "Trabajo"),
+    "narration": ("Historias", "Cotidiano"),
+    "explanation": ("Evaluación", "Reformular", "Trabajo"),
+    "negotiation": ("Trabajo", "Cotidiano", "Debate"),
+    "debate": ("Debate", "Evaluación"),
+}
+
+
+def _date_from_ms(value) -> str:
+    try:
+        moment = int(value)
+    except (TypeError, ValueError):
+        return ""
+    if moment <= 0:
+        return ""
+    try:
+        return datetime.fromtimestamp(moment / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
+    except (OverflowError, OSError, ValueError):
+        return ""
+
+
+def _record_sort_key(record):
+    return (
+        int(record.get("created_at") or 0),
+        int(record.get("updated_at") or 0),
+        str(record.get("id") or ""),
+    )
+
+
+def _assessment_of(record):
+    if not isinstance(record, dict):
+        return None
+    value = record.get("assessment")
+    return value if isinstance(value, dict) else None
+
+
+def _record_rubric(record, view=None):
+    assessment = _assessment_of(record)
+    rubric_id = (record.get("rubric_id") or (assessment or {}).get("rubric_id")
+                 or (view or {}).get("rubric_id") or RUBRIC_ID)
+    rubric_version = (record.get("rubric_version")
+                      or (assessment or {}).get("rubric_version")
+                      or (view or {}).get("rubric_version") or RUBRIC_VERSION)
+    return rubric_id, rubric_version
+
+
+def _record_function(record):
+    if not isinstance(record, dict):
+        return ""
+    direct = record.get("function") or record.get("task_type")
+    canonical = _canonical_function(direct) if direct else None
+    if canonical:
+        return canonical
+    for task in record.get("tasks") or []:
+        if isinstance(task, dict) and task.get("sample") and not _is_unseen_task(task):
+            function = _task_function(task)
+            if function:
+                return function
+    for task in record.get("tasks") or []:
+        if isinstance(task, dict) and not _is_unseen_task(task):
+            function = _task_function(task)
+            if function:
+                return function
+    return ""
+
+
+def _history_entry(record, *, is_current=False, count=0):
+    view = build_view(record, evaluation_count=count)
+    assessment = view.get("assessment")
+    rubric_id, rubric_version = _record_rubric(record, view)
+    moment = ((assessment or {}).get("evaluated_at")
+              or record.get("updated_at") or record.get("created_at"))
+    tasks = copy.deepcopy(view.get("tasks") or [])
+    samples = []
+    for task in tasks:
+        sample = task.get("sample") if isinstance(task, dict) else None
+        if isinstance(sample, dict):
+            samples.append(copy.deepcopy(sample))
+    return {
+        "id": view.get("id"),
+        "evaluation_id": view.get("id"),
+        "status": view.get("status"),
+        "is_current": bool(is_current),
+        "kind": record.get("kind") or "oral_reference",
+        "reference_evaluation_id": record.get("reference_evaluation_id"),
+        "previous_evaluation_id": record.get("previous_evaluation_id"),
+        "repeat_of": record.get("repeat_of"),
+        "function": _record_function(record) or None,
+        "rubric_id": rubric_id,
+        "rubric_version": rubric_version,
+        "created_at": record.get("created_at"),
+        "updated_at": record.get("updated_at"),
+        "evaluated_at": (assessment or {}).get("evaluated_at"),
+        "date": _date_from_ms(moment),
+        "complete": view.get("complete"),
+        "incomplete": view.get("incomplete"),
+        "completed_tasks": copy.deepcopy(view.get("completed_tasks") or []),
+        "missing_tasks": copy.deepcopy(view.get("missing_tasks") or []),
+        "skipped_tasks": copy.deepcopy(view.get("skipped_tasks") or []),
+        "tasks": tasks,
+        "samples": samples,
+        "unseen_tasks": [task for task in tasks if task.get("unseen")],
+        "comparable_tasks": [task for task in tasks if task.get("comparable")
+                             and not task.get("unseen")],
+        "dimensions": copy.deepcopy(view.get("dimensions") or []),
+        "assessment": copy.deepcopy(assessment),
+        "feedback": copy.deepcopy(view.get("feedback") or []),
+        "next": (assessment or {}).get("next", ""),
+        "summary": (assessment or {}).get("summary", ""),
+        "error_code": view.get("error_code"),
+        "error_detail": view.get("error_detail"),
+    }
+
+
+def _empty_comparison(reason="Todavía no hay dos evaluaciones para comparar.") -> dict:
+    return {
+        "available": False,
+        "comparable": False,
+        "status": "insufficient_evidence",
+        "classification": "insufficient_evidence",
+        "status_label": STATUS_LABELS["insufficient_evidence"],
+        "reason": reason,
+        "warnings": [reason],
+        "limitations": [],
+        "limitation_codes": [],
+        "limit_notes": [reason, ORIENTATION_NOTE],
+        "limits": [reason, ORIENTATION_NOTE],
+        "orientation": "orientativa",
+        "orientative": True,
+        "character": "orientativo",
+        "orientation_note": ORIENTATION_NOTE,
+        "dimensions": [],
+        "by_dimension": {},
+        "unseen_task": None,
+        "unseen_tasks": [],
+        "comparable_task": None,
+        "comparable_tasks": [],
+        "next_objective": None,
+    }
+
+
+def _task_summary(task):
+    if not isinstance(task, dict):
+        return None
+    meta = _task_public_metadata(task)
+    sample = task.get("sample") if isinstance(task.get("sample"), dict) else None
+    summary = {
+        "id": task.get("key"),
+        "key": task.get("key"),
+        "task_id": task.get("key"),
+        "function": meta["function"],
+        "task_type": task.get("task_type") or meta["task_type"],
+        "title": task.get("title", ""),
+        "label": task.get("label", ""),
+        "objective": task.get("objective", ""),
+        "prompt": task.get("prompt", ""),
+        "prompt_id": task.get("prompt_id"),
+        "prompt_hash": task.get("prompt_hash"),
+        "difficulty": meta["difficulty"],
+        "modality": (sample or {}).get("modality") or task.get("modality")
+        or meta["modality_expected"],
+        "modality_family": meta["modality_family"],
+        "modality_expected": meta["modality_expected"],
+        "rubric_id": meta["rubric_id"],
+        "rubric_version": meta["rubric_version"],
+        "variant": meta["variant"],
+        "unseen": meta["unseen"],
+        "comparable": meta["comparable"],
+        "task_role": meta["task_role"],
+        "compatibility_key": meta["compatibility_key"],
+        "shares": meta["shares"],
+        "status": task.get("status"),
+        "aids": int(task.get("aids") or (sample or {}).get("aids") or 0),
+        "aids_used": bool(task.get("aids_used") or (sample or {}).get("aids_used")),
+        "spoken": bool(task.get("spoken") or (sample or {}).get("spoken")),
+        "sample": copy.deepcopy(sample),
+        "response": task.get("response") or (sample or {}).get("text", ""),
+    }
+    if sample:
+        summary["sample_id"] = sample.get("sample_id") or sample.get("id")
+        summary["word_count"] = int(sample.get("word_count") or 0)
+        summary["audio_measured"] = bool(sample.get("audio_measured"))
+    return summary
+
+
+def _sample_modality(sample):
+    if not isinstance(sample, dict):
+        return None
+    if sample.get("modality"):
+        return sample.get("modality")
+    if sample.get("spoken") is True:
+        return "spoken"
+    return "written"
+
+
+def _sample_aids(sample):
+    if not isinstance(sample, dict):
+        return 0
+    if sample.get("aids") not in (None, ""):
+        try:
+            return max(0, int(sample.get("aids")))
+        except (TypeError, ValueError):
+            pass
+    return 1 if sample.get("aids_used") else 0
+
+
+def _sample_has_audio(sample):
+    if not isinstance(sample, dict) or not sample.get("spoken"):
+        return False
+    measurement = sample.get("speech")
+    if isinstance(measurement, dict):
+        return bool(measurement.get("valid") is True
+                    and measurement.get("quality") == "ok")
+    return bool(sample.get("audio_measured"))
+
+
+def _sample_href(evaluation_id, sample_id):
+    if not sample_id:
+        return "#progress"
+    query = {"oral_sample": sample_id, "back": "#progress"}
+    if evaluation_id:
+        query["oral_eval"] = evaluation_id
+    return "#progress?" + urllib.parse.urlencode(query)
+
+
+def _evidence_entry(citation, evaluation_id, *, role, task_role=None):
+    entry = copy.deepcopy(citation) if isinstance(citation, dict) else {}
+    entry["evaluation_id"] = entry.get("evaluation_id") or evaluation_id
+    entry["role"] = role
+    entry["side"] = "previous" if role == "previous" else "current"
+    if task_role:
+        entry["task_role"] = task_role
+    elif entry.get("unseen"):
+        entry["task_role"] = "unseen"
+    sample_id = entry.get("sample_id") or entry.get("id")
+    entry["href"] = _sample_href(entry.get("evaluation_id"), sample_id)
+    return entry
+
+
+def _sample_evidence(task, evaluation_id, *, role, task_role):
+    sample = task.get("sample") if isinstance(task, dict) else None
+    if not isinstance(sample, dict):
+        return None
+    meta = _task_public_metadata(task)
+    sample_id = sample.get("sample_id") or sample.get("id")
+    return {
+        "id": sample_id,
+        "sample_id": sample_id,
+        "evaluation_id": evaluation_id,
+        "task_id": task.get("key"),
+        "task_key": task.get("key"),
+        "task_title": task.get("title", ""),
+        "task_function": meta["function"],
+        "task_type": meta["task_type"],
+        "task_variant": meta["variant"],
+        "unseen": meta["unseen"],
+        "difficulty": meta["difficulty"],
+        "rubric_id": meta["rubric_id"],
+        "rubric_version": meta["rubric_version"],
+        "modality": _sample_modality(sample),
+        "spoken": bool(sample.get("spoken")),
+        "aids": _sample_aids(sample),
+        "aids_used": bool(sample.get("aids_used")),
+        "audio_measured": bool(sample.get("audio_measured")),
+        "word_count": int(sample.get("word_count") or 0),
+        "quote": None,
+        "text": sample.get("text", ""),
+        "created_at": sample.get("created_at"),
+        "role": role,
+        "side": "previous" if role == "previous" else "current",
+        "task_role": task_role,
+        "citation_missing": True,
+        "href": _sample_href(evaluation_id, sample_id),
+    }
+
+
+def _citation_role(citation, comparable_task, unseen_task, function_key):
+    if not isinstance(citation, dict):
+        return "other"
+    task_key = str(citation.get("task_key") or citation.get("task_id") or "")
+    unseen_key = str((unseen_task or {}).get("key") or "")
+    comparable_key = str((comparable_task or {}).get("key") or function_key or "")
+    if (citation.get("unseen") or citation.get("task_variant") == "unseen"
+            or task_key.endswith("_unseen") or task_key == unseen_key):
+        return "unseen"
+    function = _canonical_function(citation.get("task_function")
+                                   or citation.get("task_type") or task_key)
+    if task_key == comparable_key or function == function_key:
+        return "comparable"
+    return "other"
+
+
+def _dimension_citations(dim):
+    if not isinstance(dim, dict):
+        return []
+    raw = []
+    for field in ("samples", "evidence"):
+        values = dim.get(field)
+        if isinstance(values, list):
+            raw.extend(item for item in values if isinstance(item, dict))
+    if isinstance(dim.get("sample"), dict):
+        raw.append(dim["sample"])
+    for judgment in dim.get("judgments") or []:
+        if not isinstance(judgment, dict):
+            continue
+        sample = judgment.get("sample")
+        if isinstance(sample, dict):
+            raw.append(sample)
+        for evidence in judgment.get("evidence") or []:
+            if isinstance(evidence, dict):
+                raw.append(evidence)
+    entries = []
+    seen = set()
+    for item in raw:
+        marker = (str(item.get("sample_id") or item.get("id") or ""),
+                  str(item.get("quote") or ""))
+        if marker in seen:
+            continue
+        seen.add(marker)
+        entries.append(item)
+    return entries
+
+
+def _direct_level(value):
+    if isinstance(value, str):
+        key = _normalize(value)
+        if key.startswith("c1"):
+            return "C1"
+        if key.startswith("b2"):
+            return "B2"
+    return None
+
+
+def _level_rank(level):
+    return {"B2": 0, "C1": 1}.get(level)
+
+
+def _levels_for_role(dim, role, comparable_task, unseen_task, function_key):
+    levels = []
+    for judgment in (dim or {}).get("judgments") or []:
+        if not isinstance(judgment, dict):
+            continue
+        citation = judgment.get("sample") if isinstance(judgment.get("sample"), dict) else judgment
+        target = _citation_role(citation, comparable_task, unseen_task, function_key)
+        if target != role:
+            continue
+        level = _direct_level(judgment.get("level") or judgment.get("cefr_level"))
+        if level:
+            levels.append(level)
+    return levels
+
+
+def _aids_explanation(previous_aids, comparable_aids, unseen_aids, unseen_exists):
+    parts = []
+    if comparable_aids > previous_aids:
+        parts.append(
+            "La tarea comparable usó más ayuda que la referencia (%d frente a %d); "
+            "parte del cambio puede deberse a ese apoyo." % (
+                comparable_aids, previous_aids)
+        )
+    elif comparable_aids < previous_aids:
+        parts.append(
+            "La tarea comparable usó menos ayuda que la referencia (%d frente a %d)."
+            % (comparable_aids, previous_aids)
+        )
+    else:
+        parts.append(
+            "La tarea comparable usó el mismo apoyo que la referencia (%d)."
+            % comparable_aids
+        )
+    if unseen_exists:
+        if unseen_aids > comparable_aids:
+            parts.append(
+                "La tarea inédita usó más ayuda que la comparable (%d frente a %d)."
+                % (unseen_aids, comparable_aids)
+            )
+        elif unseen_aids < comparable_aids:
+            parts.append(
+                "La tarea inédita usó menos ayuda que la comparable (%d frente a %d)."
+                % (unseen_aids, comparable_aids)
+            )
+        else:
+            parts.append(
+                "La tarea inédita usó el mismo nivel de ayuda que la comparable (%d)."
+                % unseen_aids
+            )
+    return " ".join(parts)
+
+
+def _extract_tasks(record):
+    prepared = _ensure_tasks(copy.deepcopy(record))
+    return [task for task in prepared.get("tasks") or [] if isinstance(task, dict)]
+
+
+def _pick_repeat_function(reference, requested=None):
+    if requested is not None:
+        canonical = _canonical_function(requested)
+        if canonical:
+            return canonical
+        _fail("invalid_task", "No existe la función oral %s." % requested, status=422)
+    direct = _canonical_function(reference.get("function") or reference.get("task_type"))
+    if direct:
+        return direct
+    tasks = _extract_tasks(reference)
+    for task in tasks:
+        if _is_unseen_task(task):
+            continue
+        if task.get("sample") or task.get("status") in ("answered", "evaluated"):
+            function = _task_function(task)
+            if function in [item["key"] for item in TASKS]:
+                return function
+    for task in tasks:
+        if _is_unseen_task(task):
+            continue
+        function = _task_function(task)
+        if function in [item["key"] for item in TASKS]:
+            return function
+    return TASKS[0]["key"]
+
+
+def _default_repeat_function(reference):
+    try:
+        return _pick_repeat_function(reference)
+    except OralReferenceError:
+        return TASKS[0]["key"]
+
+
+def _find_task_by_function(record, function_key, *, unseen=None, active_only=False):
+    tasks = _extract_tasks(record)
+    if active_only:
+        active = [task for task in tasks
+                  if task.get("sample") or task.get("status") in ("answered", "evaluated")]
+        if active:
+            tasks = active
+        else:
+            tasks = [task for task in tasks if task.get("status") != "skipped"]
+    for task in tasks:
+        if _task_function(task) != function_key:
+            continue
+        task_unseen = _is_unseen_task(task)
+        if unseen is True and task_unseen:
+            return task
+        if unseen is False and not task_unseen:
+            return task
+        if unseen is None:
+            return task
+    return None
+
+
+def _compare_records(previous, current):
+    if previous is None or current is None:
+        return _empty_comparison()
+    prev_view = build_view(previous, evaluation_count=0)
+    curr_view = build_view(current, evaluation_count=0)
+    prev_assessment = prev_view.get("assessment")
+    curr_assessment = curr_view.get("assessment")
+
+    function_key = _record_function(current)
+    prev_tasks = _extract_tasks(previous)
+    curr_tasks = _extract_tasks(current)
+    comparable_task = None
+    unseen_task = None
+    if function_key:
+        for task in curr_tasks:
+            if _is_unseen_task(task) or _task_function(task) != function_key:
+                continue
+            comparable_task = task
+            break
+        for task in curr_tasks:
+            if _is_unseen_task(task) and _task_function(task) == function_key:
+                unseen_task = task
+                break
+        if comparable_task is None:
+            for task in curr_tasks:
+                if not _is_unseen_task(task):
+                    comparable_task = task
+                    function_key = _task_function(task) or function_key
+                    break
+        if unseen_task is None:
+            for task in curr_tasks:
+                if _is_unseen_task(task) and (
+                    not function_key or _task_function(task) == function_key
+                ):
+                    unseen_task = task
+                    break
+    if not function_key and curr_tasks:
+        first = next((task for task in curr_tasks if not _is_unseen_task(task)),
+                     curr_tasks[0])
+        function_key = _task_function(first)
+        comparable_task = first
+        unseen_task = next((task for task in curr_tasks if _is_unseen_task(task)), None)
+    previous_task = None
+    if function_key:
+        previous_task = _find_task_by_function(
+            previous, function_key, unseen=False, active_only=True)
+        if previous_task is None:
+            previous_task = _find_task_by_function(
+                previous, function_key, unseen=None, active_only=True)
+    if comparable_task is None:
+        comparable_task = next((task for task in curr_tasks
+                                if not _is_unseen_task(task)), None)
+    if unseen_task is None:
+        unseen_task = next((task for task in curr_tasks if _is_unseen_task(task)), None)
+
+    prev_sample = ((previous_task or {}).get("sample")
+                   if isinstance((previous_task or {}).get("sample"), dict) else None)
+    comp_sample = ((comparable_task or {}).get("sample")
+                   if isinstance((comparable_task or {}).get("sample"), dict) else None)
+    unseen_sample = ((unseen_task or {}).get("sample")
+                     if isinstance((unseen_task or {}).get("sample"), dict) else None)
+
+    limitations = []
+    limitation_codes = []
+    warnings = []
+
+    def add_limitation(code, message):
+        nonlocal limitations, limitation_codes, warnings
+        if code not in limitation_codes:
+            limitation_codes.append(code)
+        limitations.append(message)
+        warnings.append(message)
+
+    prev_rubric_id, prev_rubric_version = _record_rubric(previous, prev_view)
+    curr_rubric_id, curr_rubric_version = _record_rubric(current, curr_view)
+    def _rubric_versions(record, view, task):
+        assessment = _assessment_of(record) or {}
+        values = set()
+        for candidate in (
+            record.get("rubric_version"),
+            assessment.get("rubric_version"),
+            (task or {}).get("rubric_version"),
+            (view or {}).get("rubric_version"),
+        ):
+            if candidate not in (None, ""):
+                values.add(str(candidate))
+        return values or {str(RUBRIC_VERSION)}
+    def _rubric_ids(record, view, task):
+        assessment = _assessment_of(record) or {}
+        values = set()
+        for candidate in (
+            record.get("rubric_id"),
+            assessment.get("rubric_id"),
+            (task or {}).get("rubric_id"),
+            (view or {}).get("rubric_id"),
+        ):
+            if candidate not in (None, ""):
+                values.add(str(candidate))
+        return values or {str(RUBRIC_ID)}
+    prev_versions = _rubric_versions(previous, prev_view, previous_task)
+    curr_versions = _rubric_versions(current, curr_view, comparable_task)
+    prev_ids = _rubric_ids(previous, prev_view, previous_task)
+    curr_ids = _rubric_ids(current, curr_view, comparable_task)
+    rubrics_match = (
+        prev_versions == curr_versions and prev_ids == curr_ids
+    )
+    if not rubrics_match:
+        add_limitation(
+            "rubric_changed",
+            "La rúbrica cambió entre las evaluaciones (%s → %s); no se calcula "
+            "una diferencia que podría ser engañosa." % (
+                prev_rubric_version, curr_rubric_version),
+        )
+
+    def _activity_signature(task):
+        if not isinstance(task, dict):
+            return (None, None)
+        task_type = _canonical_function(
+            task.get("task_type") or task.get("kind") or task.get("key")
+        ) or _normalize(task.get("task_type") or task.get("key") or "")
+        function = _canonical_function(task.get("function")) or _task_function(task)
+        return (function, task_type)
+
+    prev_signature = _activity_signature(previous_task)
+    curr_signature = _activity_signature(comparable_task)
+    prev_activity = prev_signature[1] or prev_signature[0]
+    curr_activity = curr_signature[1] or curr_signature[0]
+    prev_active_tasks = [
+        task for task in prev_tasks
+        if task.get("sample") or task.get("status") in ("answered", "evaluated")
+    ]
+    if previous_task is None:
+        if prev_active_tasks:
+            add_limitation(
+                "activity_type_changed",
+                "El tipo de actividad cambió entre las evaluaciones (%s no está "
+                "en las tareas muestreadas de la referencia anterior); no se "
+                "calcula una diferencia." % (
+                    function_key or "la función nueva"),
+            )
+    elif curr_signature != prev_signature:
+        add_limitation(
+            "activity_type_changed",
+            "El tipo de actividad cambió (%s → %s); no se calcula una diferencia "
+            "engañosa." % (prev_activity or "—", curr_activity or "—"),
+        )
+
+    prev_difficulty = ((previous_task or {}).get("difficulty")
+                       or previous.get("difficulty") or DIFFICULTY)
+    curr_difficulty = ((comparable_task or {}).get("difficulty")
+                       or current.get("difficulty") or DIFFICULTY)
+    if str(prev_difficulty) != str(curr_difficulty):
+        add_limitation(
+            "difficulty_changed",
+            "La dificultad cambió (%s → %s); las tareas no comparten dificultad "
+            "y no se compara el nivel." % (prev_difficulty, curr_difficulty),
+        )
+
+    prev_modality = _sample_modality(prev_sample)
+    comp_modality = _sample_modality(comp_sample)
+    unseen_modality = _sample_modality(unseen_sample)
+    if prev_modality and comp_modality and prev_modality != comp_modality:
+        add_limitation(
+            "modality_changed",
+            "La modalidad cambió entre la referencia y la tarea comparable (%s → %s); "
+            "no se calcula una diferencia directa." % (
+                prev_modality, comp_modality),
+        )
+    if unseen_exists := bool(unseen_task):
+        if unseen_modality and comp_modality and unseen_modality != comp_modality:
+            add_limitation(
+                "modality_changed",
+                "La tarea inédita usó otra modalidad que la comparable (%s frente a %s); "
+                "esa parte se informa como limitación." % (
+                    unseen_modality, comp_modality),
+            )
+        if prev_modality and unseen_modality and prev_modality != unseen_modality:
+            add_limitation(
+                "modality_changed",
+                "La tarea inédita cambió de modalidad respecto a la referencia (%s → %s)."
+                % (prev_modality, unseen_modality),
+            )
+
+    comparable = not limitations
+    status_compatible = "compatible" if comparable else "not_comparable"
+    if not comparable:
+        overall_status = "not_comparable"
+    elif not curr_assessment or not prev_assessment:
+        overall_status = "insufficient_evidence"
+    else:
+        overall_status = None
+
+    warnings_text = " ".join(warnings)
+    prev_meta = {
+        "id": previous.get("id"),
+        "evaluation_id": previous.get("id"),
+        "date": _date_from_ms((prev_assessment or {}).get("evaluated_at")
+                              or previous.get("updated_at")
+                              or previous.get("created_at")),
+        "created_at": previous.get("created_at"),
+        "updated_at": previous.get("updated_at"),
+        "evaluated_at": (prev_assessment or {}).get("evaluated_at"),
+        "status": previous.get("status"),
+        "complete": bool(prev_view.get("complete")),
+        "rubric_id": prev_rubric_id,
+        "rubric_version": prev_rubric_version,
+        "function": _task_function(previous_task) if previous_task else function_key,
+        "task_id": (previous_task or {}).get("key"),
+        "task_title": (previous_task or {}).get("title", ""),
+        "prompt_id": (previous_task or {}).get("prompt_id"),
+        "difficulty": prev_difficulty,
+        "modality": prev_modality,
+        "sample_id": (prev_sample or {}).get("sample_id"),
+        "aids": _sample_aids(prev_sample) if prev_sample else None,
+        "audio_measured": bool(prev_sample.get("audio_measured")) if prev_sample else False,
+    }
+    curr_meta = {
+        "id": current.get("id"),
+        "evaluation_id": current.get("id"),
+        "date": _date_from_ms((curr_assessment or {}).get("evaluated_at")
+                              or current.get("updated_at")
+                              or current.get("created_at")),
+        "created_at": current.get("created_at"),
+        "updated_at": current.get("updated_at"),
+        "evaluated_at": (curr_assessment or {}).get("evaluated_at"),
+        "status": current.get("status"),
+        "complete": bool(curr_view.get("complete")),
+        "rubric_id": curr_rubric_id,
+        "rubric_version": curr_rubric_version,
+        "function": _task_function(comparable_task) if comparable_task else function_key,
+        "task_id": (comparable_task or {}).get("key"),
+        "task_title": (comparable_task or {}).get("title", ""),
+        "prompt_id": (comparable_task or {}).get("prompt_id"),
+        "difficulty": curr_difficulty,
+        "modality": comp_modality,
+        "sample_id": (comp_sample or {}).get("sample_id"),
+        "aids": _sample_aids(comp_sample) if comp_sample else None,
+        "audio_measured": bool(comp_sample.get("audio_measured")) if comp_sample else False,
+        "unseen_task_id": (unseen_task or {}).get("key"),
+        "unseen_modality": unseen_modality,
+    }
+
+    shared_rubric = bool(rubrics_match)
+    shared_difficulty = str(prev_difficulty) == str(curr_difficulty)
+    shared_modality = bool(
+        prev_modality and comp_modality and prev_modality == comp_modality
+        and (not unseen_task or not unseen_modality or unseen_modality == comp_modality)
+    )
+
+    prev_dims = prev_view.get("by_dimension") or {}
+    curr_dims = curr_view.get("by_dimension") or {}
+    dimension_results = []
+    for key in DIMENSIONS:
+        prev_dim = prev_dims.get(key) or _placeholder_dimension(key)
+        curr_dim = curr_dims.get(key) or _placeholder_dimension(key)
+        prev_level = _direct_level(prev_dim.get("cefr_level") or prev_dim.get("level"))
+        curr_level = _direct_level(curr_dim.get("cefr_level") or curr_dim.get("level"))
+        prev_citations = _dimension_citations(prev_dim)
+        curr_citations = _dimension_citations(curr_dim)
+        prev_evidence = []
+        for citation in prev_citations:
+            entry = _evidence_entry(citation, previous.get("id"), role="previous")
+            citation_function = _canonical_function(
+                citation.get("task_function") or citation.get("task_type")
+                or citation.get("task_id") or ""
+            )
+            entry["task_role"] = (
+                "comparable"
+                if citation_function == function_key and not citation.get("unseen")
+                else "other"
+            )
+            prev_evidence.append(entry)
+        if not prev_evidence and isinstance(previous_task, dict):
+            sample_ref = _sample_evidence(previous_task, previous.get("id"),
+                                          role="previous", task_role="comparable")
+            if sample_ref:
+                prev_evidence.append(sample_ref)
+        comp_evidence = []
+        unseen_evidence = []
+        for citation in curr_citations:
+            role_task = _citation_role(citation, comparable_task, unseen_task, function_key)
+            role = ("current_unseen" if role_task == "unseen"
+                    else "current_comparable" if role_task == "comparable"
+                    else "current")
+            entry = _evidence_entry(citation, current.get("id"), role=role,
+                                    task_role=role_task)
+            if role_task == "unseen":
+                unseen_evidence.append(entry)
+            else:
+                comp_evidence.append(entry)
+        if not comp_evidence and isinstance(comparable_task, dict):
+            sample_ref = _sample_evidence(comparable_task, current.get("id"),
+                                          role="current_comparable",
+                                          task_role="comparable")
+            if sample_ref:
+                comp_evidence.append(sample_ref)
+        if isinstance(unseen_task, dict) and not unseen_evidence:
+            sample_ref = _sample_evidence(unseen_task, current.get("id"),
+                                          role="current_unseen", task_role="unseen")
+            if sample_ref:
+                unseen_evidence.append(sample_ref)
+
+        aligned = []
+        for entry in prev_evidence:
+            aligned.append(copy.deepcopy(entry))
+        for entry in comp_evidence:
+            aligned.append(copy.deepcopy(entry))
+        for entry in unseen_evidence:
+            aligned.append(copy.deepcopy(entry))
+
+        comp_levels_explicit = _levels_for_role(
+            curr_dim, "comparable", comparable_task, unseen_task, function_key
+        )
+        unseen_levels_explicit = _levels_for_role(
+            curr_dim, "unseen", comparable_task, unseen_task, function_key
+        )
+        all_explicit = [
+            _direct_level(j.get("level") or j.get("cefr_level"))
+            for j in (curr_dim.get("judgments") or [])
+            if isinstance(j, dict)
+        ]
+        all_explicit = [level for level in all_explicit if level]
+        mixed_levels = len(set(all_explicit)) > 1
+        comparable_current_level = comp_levels_explicit[-1] if comp_levels_explicit else curr_level
+        if comparable_current_level in (None,) and comp_sample:
+            comparable_current_level = curr_level
+        unseen_current_level = unseen_levels_explicit[-1] if unseen_levels_explicit else curr_level
+        if unseen_task is None:
+            unseen_current_level = None
+        elif not unseen_sample and not unseen_levels_explicit:
+            unseen_current_level = None
+        task_level_conflict = False
+        if (comp_levels_explicit and unseen_levels_explicit
+                and set(comp_levels_explicit) != set(unseen_levels_explicit)):
+            task_level_conflict = True
+        if (curr_level and unseen_levels_explicit
+                and _level_rank(curr_level) is not None
+                and any(_level_rank(level) != _level_rank(curr_level)
+                        for level in unseen_levels_explicit)):
+            task_level_conflict = True
+        if (curr_level and comp_levels_explicit
+                and _level_rank(curr_level) is not None
+                and any(_level_rank(level) != _level_rank(curr_level)
+                        for level in comp_levels_explicit)):
+            task_level_conflict = True
+        if unseen_task is not None and unseen_sample is None:
+            unseen_missing = True
+        else:
+            unseen_missing = False
+
+        prev_aids = _sample_aids(prev_sample) if prev_sample else 0
+        comp_aids = _sample_aids(comp_sample) if comp_sample else 0
+        unseen_aids = _sample_aids(unseen_sample) if unseen_sample else 0
+        aids_changed = bool(
+            (prev_sample and comp_sample and comp_aids != prev_aids)
+            or (unseen_sample and comp_sample and unseen_aids != comp_aids)
+        )
+        aids_text = _aids_explanation(prev_aids, comp_aids, unseen_aids,
+                                      unseen_task is not None)
+        aids_info = {
+            "previous": prev_aids,
+            "comparable": comp_aids,
+            "unseen": unseen_aids if unseen_task is not None else None,
+            "current": comp_aids + (unseen_aids if unseen_task is not None else 0),
+            "changed": aids_changed,
+            "explanation": aids_text,
+            "text": aids_text,
+        }
+
+        dim_limitations = list(limitations)
+        dim_codes = list(limitation_codes)
+        if comparable and key == "fluency":
+            prev_audio = _sample_has_audio(prev_sample)
+            comp_audio = _sample_has_audio(comp_sample)
+            unseen_audio = (_sample_has_audio(unseen_sample)
+                            if unseen_task is not None else True)
+            if not prev_audio or not comp_audio or not unseen_audio:
+                msg = (
+                    "Sin medición acústica local válida en todas las muestras de "
+                    "fluidez oral (referencia o prueba nueva); la fluidez se informa "
+                    "sin comparar niveles y el historial previo sigue disponible."
+                )
+                if "audio_missing" not in dim_codes:
+                    dim_codes.append("audio_missing")
+                    dim_limitations.append(msg)
+        dim_comparable = comparable and "audio_missing" not in dim_codes
+        local_status = None
+        if not dim_comparable:
+            local_status = "not_comparable"
+        elif not curr_assessment or not prev_assessment:
+            local_status = "insufficient_evidence"
+        elif prev_level is None or curr_level is None:
+            local_status = "insufficient_evidence"
+        elif not prev_sample or not comp_sample:
+            local_status = "insufficient_evidence"
+        elif unseen_task is not None and unseen_missing:
+            local_status = "insufficient_evidence"
+        elif mixed_levels or task_level_conflict:
+            local_status = "contradictory_evidence"
+        else:
+            delta_value = (_level_rank(curr_level) or 0) - (_level_rank(prev_level) or 0)
+            aids_conflict = bool(delta_value > 0 and (
+                comp_aids > prev_aids
+                or (unseen_task is not None and unseen_aids > prev_aids)
+            ))
+            if aids_conflict:
+                local_status = "contradictory_evidence"
+            elif delta_value > 0:
+                local_status = "progress"
+            elif delta_value < 0:
+                local_status = "regression"
+            else:
+                local_status = "stable"
+
+        delta = None
+        if local_status not in ("not_comparable", "insufficient_evidence"):
+            if prev_level is not None and curr_level is not None:
+                delta = (_level_rank(curr_level) or 0) - (_level_rank(prev_level) or 0)
+        if local_status == "progress":
+            explanation = (
+                "Avance en %s: pasa de %s a %s. %s" % (
+                    DIMENSION_LABELS[key], prev_level or "—", curr_level or "—",
+                    "La tarea inédita también sostiene el cambio." if unseen_task
+                    and not task_level_conflict else "")
+            ).strip()
+        elif local_status == "regression":
+            explanation = "Retroceso en %s: pasa de %s a %s." % (
+                DIMENSION_LABELS[key], prev_level or "—", curr_level or "—")
+        elif local_status == "stable":
+            explanation = "Sin cambio de nivel en %s (%s)." % (
+                DIMENSION_LABELS[key], curr_level or "—")
+        elif local_status == "contradictory_evidence":
+            reasons = []
+            if mixed_levels:
+                reasons.append("los juicios de la dimensión mezclan B2 y C1")
+            if task_level_conflict:
+                reasons.append(
+                    "la tarea comparable y la inédita no coinciden en el nivel observado"
+                )
+            if delta is not None and delta > 0 and (
+                comp_aids > prev_aids
+                or (unseen_task is not None and unseen_aids > prev_aids)
+            ):
+                reasons.append(
+                    "el nivel sube mientras aumentan las ayudas (%d → %d)"
+                    % (prev_aids, max(comp_aids, unseen_aids))
+                )
+            if not reasons:
+                reasons.append("las citas nuevas no confirman el cambio")
+            explanation = "Evidencia contradictoria en %s: %s." % (
+                DIMENSION_LABELS[key], "; ".join(reasons))
+        elif local_status == "not_comparable":
+            explanation = "Sin comparabilidad en %s: %s" % (
+                DIMENSION_LABELS[key], " ".join(dim_limitations))
+        else:
+            missing_bits = []
+            if not prev_assessment or not curr_assessment:
+                missing_bits.append("falta una evaluación validada")
+            if prev_level is None:
+                missing_bits.append("la referencia no tiene nivel en esta dimensión")
+            if curr_level is None:
+                missing_bits.append("la prueba nueva no tiene nivel en esta dimensión")
+            if unseen_task is not None and unseen_missing:
+                missing_bits.append("falta la muestra de la tarea inédita")
+            if not missing_bits:
+                missing_bits.append("faltan muestras alineadas")
+            explanation = "Muestra insuficiente en %s: %s." % (
+                DIMENSION_LABELS[key], "; ".join(missing_bits))
+
+        dim_limits = list(dim_limitations)
+        if isinstance(prev_dim.get("limit_notes"), list):
+            pass  # los límites de rúbrica ya viajan en dimensiones del historial
+        dim_limits.append(ORIENTATION_NOTE)
+        dim_result = {
+            "key": key,
+            "dimension": key,
+            "label": DIMENSION_LABELS[key],
+            "comparable": bool(dim_comparable),
+            "status": local_status,
+            "classification": local_status,
+            "status_label": STATUS_LABELS.get(local_status, local_status),
+            "is_progress": local_status == "progress",
+            "has_contradictory_evidence": local_status == "contradictory_evidence",
+            "is_not_comparable": local_status == "not_comparable",
+            "is_insufficient_evidence": local_status == "insufficient_evidence",
+            "previous": {
+                "cefr_level": prev_level,
+                "level": prev_level,
+                "status": prev_dim.get("status"),
+                "confidence": copy.deepcopy(prev_dim.get("confidence")),
+                "aids": prev_aids,
+                "modality": prev_modality,
+                "sample_id": (prev_sample or {}).get("sample_id"),
+                "audio_measured": bool(prev_sample.get("audio_measured")) if prev_sample else False,
+            },
+            "current": {
+                "cefr_level": curr_level,
+                "level": curr_level,
+                "status": curr_dim.get("status"),
+                "confidence": copy.deepcopy(curr_dim.get("confidence")),
+                "aids": comp_aids,
+                "modality": comp_modality,
+                "sample_id": (comp_sample or {}).get("sample_id"),
+                "audio_measured": bool(comp_sample.get("audio_measured")) if comp_sample else False,
+            },
+            "comparable_task": {
+                "level": comparable_current_level,
+                "cefr_level": comparable_current_level,
+                "levels": comp_levels_explicit,
+                "source": "evidence" if comp_levels_explicit else "dimension",
+                "task_id": (comparable_task or {}).get("key"),
+                "sample_id": (comp_sample or {}).get("sample_id"),
+                "evidence": copy.deepcopy(comp_evidence),
+            },
+            "unseen_task": {
+                "level": unseen_current_level,
+                "cefr_level": unseen_current_level,
+                "levels": unseen_levels_explicit,
+                "source": "evidence" if unseen_levels_explicit else "dimension",
+                "task_id": (unseen_task or {}).get("key"),
+                "sample_id": (unseen_sample or {}).get("sample_id"),
+                "evidence": copy.deepcopy(unseen_evidence),
+                "identified_separately": unseen_task is not None,
+            } if unseen_task is not None else None,
+            "delta": delta,
+            "direction": ("up" if delta and delta > 0 else "down" if delta and delta < 0
+                          else "same" if delta == 0 else "unknown"),
+            "aligned_evidence": aligned,
+            "evidence": aligned,
+            "quotes": [
+                {"role": entry.get("role"), "task_id": entry.get("task_id"),
+                 "sample_id": entry.get("sample_id"), "quote": entry.get("quote"),
+                 "href": entry.get("href")}
+                for entry in aligned if entry.get("quote")
+            ],
+            "aids": aids_info,
+            "aids_change": aids_info["changed"],
+            "aids_explanation": aids_text,
+            "explanation": explanation,
+            "limitations": dim_limitations,
+            "limitation_codes": dim_codes,
+            "limits": dim_limits,
+            "orientation_note": ORIENTATION_NOTE,
+        }
+        dimension_results.append(dim_result)
+
+    by_dimension = {dim["key"]: dim for dim in dimension_results}
+    statuses = [dim["status"] for dim in dimension_results]
+    progress_keys = [dim["key"] for dim in dimension_results if dim["status"] == "progress"]
+    contradictory_keys = [dim["key"] for dim in dimension_results
+                          if dim["status"] == "contradictory_evidence"]
+    not_comparable_keys = [dim["key"] for dim in dimension_results
+                           if dim["status"] in ("not_comparable", "insufficient_evidence")]
+    regression_keys = [dim["key"] for dim in dimension_results
+                       if dim["status"] == "regression"]
+    if overall_status is None:
+        if contradictory_keys:
+            overall_status = "contradictory_evidence"
+        elif progress_keys:
+            overall_status = "progress"
+        elif regression_keys:
+            overall_status = "regression"
+        elif any(status == "stable" for status in statuses):
+            overall_status = "stable"
+        else:
+            overall_status = "insufficient_evidence"
+
+    aids_summary = {
+        "previous": prev_meta.get("aids"),
+        "comparable": curr_meta.get("aids"),
+        "unseen": _sample_aids(unseen_sample) if unseen_sample else None,
+        "changed": any(dim["aids"]["changed"] for dim in dimension_results),
+        "explanations": [dim["aids_explanation"] for dim in dimension_results],
+    }
+    summary_parts = [
+        "Comparación orientativa entre la referencia del %s (%s) y la prueba del %s (%s)."
+        % (prev_meta.get("date") or "—", prev_meta.get("rubric_version") or "—",
+           curr_meta.get("date") or "—", curr_meta.get("rubric_version") or "—")
+    ]
+    if not comparable:
+        summary_parts.append("No es comparable: " + " ".join(limitations))
+    else:
+        if progress_keys:
+            summary_parts.append(
+                "Avance en %s." % ", ".join(DIMENSION_LABELS[key] for key in progress_keys)
+            )
+        if contradictory_keys:
+            summary_parts.append(
+                "Evidencia contradictoria en %s." % ", ".join(
+                    DIMENSION_LABELS[key] for key in contradictory_keys)
+            )
+        if regression_keys:
+            summary_parts.append(
+                "Retroceso en %s." % ", ".join(
+                    DIMENSION_LABELS[key] for key in regression_keys)
+            )
+        if not progress_keys and not contradictory_keys and not regression_keys:
+            summary_parts.append("Sin cambios de nivel con la evidencia disponible.")
+        if any(dim["aids"]["changed"] for dim in dimension_results):
+            summary_parts.append("Hay diferencias en el uso de ayudas explicadas por dimensión.")
+
+    shared_rubric_info = {
+        "id": RUBRIC_ID,
+        "previous": {"id": prev_rubric_id, "version": prev_rubric_version},
+        "current": {"id": curr_rubric_id, "version": curr_rubric_version},
+        "shared": shared_rubric,
+        "changes": not shared_rubric,
+    }
+    comparison = {
+        "available": True,
+        "comparable": bool(comparable),
+        "compatible": bool(comparable),
+        "status": overall_status,
+        "classification": overall_status,
+        "status_label": STATUS_LABELS.get(overall_status, overall_status),
+        "is_progress": overall_status == "progress",
+        "has_contradictory_evidence": overall_status == "contradictory_evidence",
+        "is_not_comparable": overall_status == "not_comparable",
+        "compatibility_status": status_compatible,
+        "references": {"previous": prev_meta, "current": curr_meta},
+        "previous": prev_meta,
+        "current": curr_meta,
+        "reference_id": previous.get("id"),
+        "repeat_of": previous.get("id"),
+        "evaluations": [prev_meta, curr_meta],
+        "function": function_key,
+        "task_type": function_key,
+        "difficulty": {
+            "previous": prev_difficulty,
+            "current": curr_difficulty,
+            "shared": shared_difficulty,
+        },
+        "rubric": shared_rubric_info,
+        "modality": {
+            "previous": prev_modality,
+            "comparable": comp_modality,
+            "unseen": unseen_modality if unseen_task is not None else None,
+            "shared": shared_modality,
+        },
+        "comparable_task": _task_summary(comparable_task),
+        "unseen_task": _task_summary(unseen_task) if unseen_task is not None else None,
+        "novel_task": _task_summary(unseen_task) if unseen_task is not None else None,
+        "inédita": _task_summary(unseen_task) if unseen_task is not None else None,
+        "comparable_tasks": [_task_summary(comparable_task)] if comparable_task else [],
+        "unseen_tasks": [_task_summary(unseen_task)] if unseen_task is not None else [],
+        "dimensions": dimension_results,
+        "by_dimension": by_dimension,
+        "aids": aids_summary,
+        "aids_explanation": " ".join(
+            dim["aids_explanation"] for dim in dimension_results
+            if dim["aids"]["changed"]
+        ) or "No hay diferencias en el uso de ayudas entre las muestras comparadas.",
+        "limitations": limitations,
+        "limitation_codes": limitation_codes,
+        "warnings": warnings,
+        "warning": warnings_text,
+        "limit_notes": [*limitations, ORIENTATION_NOTE],
+        "limits": [*COMMON_LIMITS, *limitations, ORIENTATION_NOTE],
+        "orientation": "orientativa",
+        "orientative": True,
+        "character": "orientativo",
+        "orientation_note": ORIENTATION_NOTE,
+        "summary": " ".join(summary_parts),
+        "progress_dimensions": progress_keys,
+        "contradictory_dimensions": contradictory_keys,
+        "not_comparable_dimensions": not_comparable_keys,
+        "regression_dimensions": regression_keys,
+        "dated": True,
+    }
+    return comparison
+
+
+def _choose_objective_dimension(comparison, view):
+    if comparison and comparison.get("available"):
+        dims = comparison.get("by_dimension") or {}
+        order_groups = [
+            ("contradictory_evidence",),
+            ("regression",),
+            ("not_comparable", "insufficient_evidence"),
+            ("stable", "progress"),
+        ]
+        for group in order_groups:
+            for key in DIMENSIONS:
+                dim = dims.get(key) or {}
+                if dim.get("status") not in group:
+                    continue
+                level = (dim.get("current") or {}).get("cefr_level")
+                if group != ("stable", "progress") or level != "C1":
+                    return key
+        return DIMENSIONS[0]
+    dims = (view or {}).get("by_dimension") or {}
+    ranked = []
+    for index, key in enumerate(DIMENSIONS):
+        dim = dims.get(key) or {}
+        level = _direct_level(dim.get("cefr_level") or dim.get("level"))
+        rank = _level_rank(level)
+        if rank is None:
+            score = 0
+        elif rank == 0:
+            score = 1
+        else:
+            score = 2
+        ranked.append((score, index, key))
+    ranked.sort()
+    return ranked[0][2] if ranked else DIMENSIONS[0]
+
+
+def _collect_objective_refs(comparison, view, dimension_key):
+    refs = []
+    seen = set()
+    if comparison and comparison.get("available"):
+        dim = (comparison.get("by_dimension") or {}).get(dimension_key) or {}
+        for entry in dim.get("aligned_evidence") or []:
+            if not isinstance(entry, dict):
+                continue
+            marker = (entry.get("evaluation_id"), entry.get("sample_id"),
+                      entry.get("quote"), entry.get("role"))
+            if marker in seen:
+                continue
+            seen.add(marker)
+            refs.append({
+                "id": entry.get("sample_id") or entry.get("id") or marker[0],
+                "source": "oral_reference",
+                "kind": "oral_sample",
+                "role": entry.get("role"),
+                "task_role": entry.get("task_role"),
+                "evaluation_id": entry.get("evaluation_id"),
+                "sample_id": entry.get("sample_id") or entry.get("id"),
+                "task_id": entry.get("task_id"),
+                "task_title": entry.get("task_title", ""),
+                "quote": entry.get("quote") or "",
+                "unseen": bool(entry.get("unseen")),
+                "modality": entry.get("modality"),
+                "aids": entry.get("aids"),
+                "occurred_at": entry.get("created_at"),
+                "date": _date_from_ms(entry.get("created_at")),
+                "href": entry.get("href"),
+                "citation_missing": bool(entry.get("citation_missing")),
+            })
+    if not refs and isinstance(view, dict):
+        dim = (view.get("by_dimension") or {}).get(dimension_key) or {}
+        evaluation_id = view.get("id")
+        for citation in _dimension_citations(dim):
+            entry = _evidence_entry(citation, evaluation_id, role="current")
+            marker = (entry.get("evaluation_id"), entry.get("sample_id"),
+                      entry.get("quote"), "current")
+            if marker in seen:
+                continue
+            seen.add(marker)
+            refs.append({
+                "id": entry.get("sample_id") or entry.get("id"),
+                "source": "oral_reference",
+                "kind": "oral_sample",
+                "role": "current",
+                "evaluation_id": entry.get("evaluation_id"),
+                "sample_id": entry.get("sample_id"),
+                "task_id": entry.get("task_id"),
+                "task_title": entry.get("task_title", ""),
+                "quote": entry.get("quote") or "",
+                "unseen": bool(entry.get("unseen")),
+                "modality": entry.get("modality"),
+                "aids": entry.get("aids"),
+                "occurred_at": entry.get("created_at"),
+                "date": _date_from_ms(entry.get("created_at")),
+                "href": entry.get("href"),
+                "citation_missing": False,
+            })
+    return refs[:6]
+
+
+def _existing_practice_for(function_key, dimension_key):
+    catalog = []
+    try:
+        catalog = planner.load_catalog()
+    except Exception:  # noqa: BLE001
+        catalog = []
+    wanted_kinds = []
+    for label in FUNCTION_SCENE_KINDS.get(function_key or "", ()):
+        wanted_kinds.append(label.casefold())
+    if dimension_key in ("precision", "repertoire"):
+        wanted_kinds.append("reformular")
+    elif dimension_key in ("interaction", "debate"):
+        wanted_kinds.append("debate")
+    elif dimension_key in ("coherence", "narration"):
+        wanted_kinds.append("historias")
+    elif dimension_key == "fluency":
+        wanted_kinds.append("rápidas")
+    selected_index = None
+    selected_scene = None
+    for wanted in wanted_kinds:
+        for index, scene in enumerate(catalog):
+            if not isinstance(scene, dict):
+                continue
+            kind = str(scene.get("kind") or "").strip().casefold()
+            if kind == wanted:
+                selected_index = index
+                selected_scene = scene
+                break
+        if selected_scene is not None:
+            break
+    if selected_scene is None:
+        for index, scene in enumerate(catalog):
+            if isinstance(scene, dict) and scene.get("title"):
+                selected_index = index
+                selected_scene = scene
+                break
+    if selected_scene is None:
+        return {
+            "kind": "free",
+            "category": "free",
+            "id": "free",
+            "href": "#practice",
+            "label": "Elegir práctica existente",
+            "title": "Práctica libre",
+            "visible": True,
+            "implemented": True,
+            "opens_existing": True,
+            "scene_index": None,
+            "scene_id": None,
+            "scene_title": None,
+            "scene_kind": None,
+            "scene_goal": None,
+        }
+    title = selected_scene.get("title") or "Práctica"
+    slug = re.sub(r"[^a-z0-9]+", "-",
+                  _normalize(title)).strip("-") or "escena"
+    return {
+        "kind": "scene",
+        "category": "scene",
+        "id": "scene:" + slug,
+        "action_id": "scene:" + slug,
+        "href": "#practice",
+        "label": "Abrir práctica existente",
+        "title": title,
+        "scene_index": selected_index,
+        "scene_id": "scene:" + slug,
+        "scene_title": title,
+        "scene_kind": selected_scene.get("kind") or "",
+        "scene_goal": selected_scene.get("goal") or "",
+        "visible": True,
+        "implemented": True,
+        "opens_existing": True,
+    }
+
+
+def _build_next_objective(previous, current, comparison):
+    source = None
+    if current is not None and (_assessment_of(current) or current.get("status") == "completed"):
+        source = current
+    elif previous is not None and _assessment_of(previous):
+        source = previous
+    elif current is not None:
+        source = current
+    elif previous is not None:
+        source = previous
+    if source is None:
+        return None
+    view = build_view(source, evaluation_count=0)
+    if not view.get("assessment") and not comparison.get("available"):
+        return None
+    dimension_key = _choose_objective_dimension(comparison, view)
+    dimension_label = DIMENSION_LABELS.get(dimension_key, dimension_key)
+    function_key = (comparison.get("function") if comparison.get("available") else None) \
+        or _record_function(current or previous or {}) or TASKS[0]["key"]
+    task = _find_task_by_function(source, function_key, unseen=False)
+    if task is None:
+        task = next((item for item in _extract_tasks(source)
+                     if not _is_unseen_task(item)), None)
+    if task is None:
+        task = _extract_tasks(source)[0] if _extract_tasks(source) else TASKS[0]
+    task_title = task.get("title") or function_key
+    practice = _existing_practice_for(function_key, dimension_key)
+    refs = _collect_objective_refs(comparison, view, dimension_key)
+    if not refs and isinstance(view.get("by_dimension"), dict):
+        for key in DIMENSIONS:
+            refs = _collect_objective_refs(comparison, view, key)
+            if refs:
+                break
+    guidance = DIMENSION_GUIDANCE.get(dimension_key, "practica esta dimensión con una muestra nueva")
+    status = ((comparison.get("by_dimension") or {}).get(dimension_key) or {}).get("status") \
+        if comparison.get("available") else None
+    status_label = STATUS_LABELS.get(status, "Orientativo") if status else "Orientativo"
+    title = "Objetivo: %s en %s" % (dimension_label, task_title)
+    objective = (
+        "Practicar %s en una tarea de tipo %s: %s." % (
+            dimension_label, task_title, guidance)
+    )
+    reason_parts = ["Objetivo propuesto a partir de las citas de la evaluación oral."]
+    if comparison.get("available"):
+        reason_parts.append(
+            "Estado comparado de %s: %s." % (dimension_label, status_label)
+        )
+        if comparison.get("summary"):
+            reason_parts.append(comparison.get("summary"))
+    if refs:
+        reason_parts.append(
+            "Referencias: %d cita(s) de muestra enlazadas." % len(refs)
+        )
+    reason = " ".join(reason_parts)
+    next_objective = {
+        "id": "oral-objective:%s:%s" % (source.get("id"), dimension_key),
+        "kind": practice["kind"],
+        "category": practice["kind"],
+        "priority_label": "Siguiente objetivo",
+        "title": title,
+        "objective": objective,
+        "reason": reason,
+        "estimated_minutes": 10,
+        "duration_minutes": 10,
+        "mode": "spoken",
+        "written_available": True,
+        "written": True,
+        "actionable": True,
+        "opens_existing_practice": True,
+        "dimension": dimension_key,
+        "dimension_label": dimension_label,
+        "source_evaluation_id": source.get("id"),
+        "source_task_id": task.get("key"),
+        "status": status,
+        "status_label": status_label,
+        "orientation_label": "Orientativo",
+        "href": practice.get("href", "#practice"),
+        "practice": copy.deepcopy(practice),
+        "evidence_refs": refs,
+        "references": copy.deepcopy(refs),
+        "orientation": "orientativa",
+        "orientative": True,
+        "orientation_note": ORIENTATION_NOTE,
+        "limits": [ORIENTATION_NOTE, *COMMON_LIMITS],
+        "scene_index": practice.get("scene_index"),
+        "scene_id": practice.get("scene_id"),
+        "scene_title": practice.get("scene_title"),
+        "scene_kind": practice.get("scene_kind"),
+        "scene_goal": practice.get("scene_goal"),
+        "implemented": True,
+    }
+    return next_objective
+
+
+def _build_invitation(records_chrono, current_record):
+    reference = None
+    for record in reversed(records_chrono):
+        if _assessment_of(record) and record.get("status") != "skipped":
+            reference = record
+            break
+    if reference is None:
+        for record in reversed(records_chrono):
+            if any(isinstance(task, dict) and task.get("sample")
+                   for task in record.get("tasks") or []):
+                reference = record
+                break
+    if reference is None and records_chrono:
+        reference = records_chrono[-1]
+    available = reference is not None
+    functions = []
+    if available:
+        seen = set()
+        tasks = _extract_tasks(reference)
+        for key in (task["key"] for task in TASKS):
+            task = next((item for item in tasks
+                         if not _is_unseen_task(item)
+                         and _task_function(item) == key), None)
+            if task is None:
+                continue
+            seen.add(key)
+            functions.append({
+                "key": key,
+                "task_id": key,
+                "function": key,
+                "title": task.get("title", key),
+                "label": task.get("label", ""),
+                "prompt_id": task.get("prompt_id"),
+                "difficulty": task.get("difficulty") or DIFFICULTY,
+                "rubric_id": task.get("rubric_id") or RUBRIC_ID,
+                "rubric_version": task.get("rubric_version") or RUBRIC_VERSION,
+                "modality": (task.get("modality_family")
+                             or task.get("modality_expected") or TASK_MODALITY),
+                "has_sample": bool(task.get("sample")),
+                "comparable_variant": "same_prompt",
+                "unseen_variant": "rf37:%s:unseen:v1" % key,
+            })
+        if not functions:
+            for definition in TASKS:
+                functions.append({
+                    "key": definition["key"],
+                    "task_id": definition["key"],
+                    "function": definition["key"],
+                    "title": definition["title"],
+                    "label": definition.get("label", ""),
+                    "prompt_id": definition["prompt_id"],
+                    "difficulty": definition["difficulty"],
+                    "rubric_id": definition["rubric_id"],
+                    "rubric_version": definition["rubric_version"],
+                    "modality": definition["modality_family"],
+                    "has_sample": False,
+                    "comparable_variant": "same_prompt",
+                    "unseen_variant": "rf37:%s:unseen:v1" % definition["key"],
+                })
+    default_function = _default_repeat_function(reference) if available else None
+    return {
+        "available": bool(available),
+        "action": "repeat",
+        "label": "Repetir evaluación",
+        "message": (
+            "Puedes repetir la evaluación cuando quieras: combinará una tarea "
+            "comparable y otra inédita de la misma función, sin interrumpir una "
+            "conversación en curso."
+            if available else
+            "Completa una evaluación para poder repetirla y comparar resultados."
+        ),
+        "when": "student_choice",
+        "automatic": False,
+        "interrupts_conversation": False,
+        "interrupts": False,
+        "defer_allowed": True,
+        "reference_id": reference.get("id") if reference else None,
+        "reference_date": _date_from_ms(
+            (reference or {}).get("updated_at") or (reference or {}).get("created_at")
+        ) if reference else None,
+        "reference_rubric_version": (
+            _record_rubric(reference)[1] if reference else None
+        ),
+        "default_function": default_function,
+        "function": default_function,
+        "functions": functions,
+        "options": functions,
+        "links": {"home": "#home", "practice": "#practice"},
+        "deferred": False,
+        "deferred_at": None,
+        "current_evaluation_id": current_record.get("id") if current_record else None,
+    }
+
+
+def _decorate_document(doc, records, current_record):
+    records_chrono = sorted(records, key=_record_sort_key)
+    current_id = current_record.get("id") if isinstance(current_record, dict) else None
+    history = []
+    for record in reversed(records_chrono):
+        history.append(_history_entry(
+            record,
+            is_current=bool(current_id and record.get("id") == current_id),
+            count=len(records),
+        ))
+    doc["history"] = history
+    doc["history_count"] = len(history)
+    previous_record = None
+    if current_record is not None:
+        ref_id = (current_record.get("reference_evaluation_id")
+                  or current_record.get("previous_evaluation_id")
+                  or current_record.get("repeat_of"))
+        if ref_id:
+            previous_record = next(
+                (record for record in records_chrono if record.get("id") == ref_id),
+                None,
+            )
+        if previous_record is None:
+            current_key = _record_sort_key(current_record)
+            earlier = [record for record in records_chrono
+                       if record.get("id") != current_id
+                       and _record_sort_key(record) <= current_key]
+            assessed = [record for record in earlier if _assessment_of(record)]
+            if assessed:
+                previous_record = assessed[-1]
+            elif earlier:
+                previous_record = earlier[-1]
+            else:
+                others = [record for record in records_chrono
+                          if record.get("id") != current_id]
+                if others:
+                    previous_record = others[-1]
+    reference_entry = None
+    if previous_record is not None:
+        reference_entry = next((entry for entry in history
+                                if entry.get("id") == previous_record.get("id")), None)
+    doc["reference"] = copy.deepcopy(reference_entry) if reference_entry else None
+    doc["previous_evaluation"] = copy.deepcopy(reference_entry) if reference_entry else None
+    doc["reference_id"] = previous_record.get("id") if previous_record else None
+    comparison = (_compare_records(previous_record, current_record)
+                  if previous_record is not None and current_record is not None
+                  else _empty_comparison())
+    doc["comparison"] = comparison
+    doc["compare"] = comparison
+    doc["orientation_note"] = ORIENTATION_NOTE
+    doc["orientative"] = True
+    doc["next_objective"] = _build_next_objective(previous_record, current_record,
+                                                  comparison)
+    doc["recommendation"] = doc["next_objective"]
+    doc["invitation"] = _build_invitation(records_chrono, current_record)
+    current_view_tasks = doc.get("tasks") or []
+    doc["unseen_tasks"] = [
+        _task_summary(task) for task in _extract_tasks(current_record or {})
+        if _is_unseen_task(task)
+    ] if current_record is not None else []
+    doc["comparable_tasks"] = [
+        _task_summary(task) for task in _extract_tasks(current_record or {})
+        if task.get("comparable") and not _is_unseen_task(task)
+    ] if current_record is not None else []
+    if not doc["unseen_tasks"] and current_view_tasks:
+        doc["unseen_tasks"] = [task for task in current_view_tasks if task.get("unseen")]
+    doc["history_dated"] = True
+    return doc
+
+
+def _document(store_obj, record):
+    try:
+        records = store_obj.list_oral_evaluations()
+    except Exception:  # noqa: BLE001
+        records = [record] if isinstance(record, dict) else []
+    if isinstance(record, dict):
+        found = False
+        for index, item in enumerate(records):
+            if item.get("id") == record.get("id"):
+                records[index] = record
+                found = True
+                break
+        if not found:
+            records.append(record)
+    count = len(records)
+    if record is None:
+        doc = build_view(None, evaluation_count=count)
+    else:
+        doc = build_view(record, evaluation_count=count)
+    return _decorate_document(doc, records, record)
+
+
 def payload(store_obj, evaluation_id=None) -> dict:
     """Documento actual de la referencia oral (sin llamar al evaluador)."""
     if evaluation_id is not None:
@@ -1669,12 +3667,91 @@ def payload(store_obj, evaluation_id=None) -> dict:
                   "No existe la evaluación oral %s." % evaluation_id, status=404)
     else:
         record = store_obj.get_oral_evaluation()
-    count = _evaluation_count(store_obj)
     record = _ensure_tasks(record) if record is not None else None
-    return build_view(record, evaluation_count=count)
+    return _document(store_obj, record)
+
+
+def _repeat(store_obj, body, evaluator=None):
+    """Inicia una repetición que conserva la referencia anterior (RF-37)."""
+    explicit = None
+    for key in ("reference_evaluation_id", "previous_evaluation_id", "repeat_of",
+                "reference", "referencia"):
+        value = body.get(key)
+        if isinstance(value, str) and value.strip():
+            explicit = value.strip()
+            break
+    if explicit is None:
+        candidate = body.get("evaluation_id")
+        if isinstance(candidate, str) and candidate.strip() \
+                and store_obj.get_oral_evaluation(candidate.strip()) is not None:
+            explicit = candidate.strip()
+    records = store_obj.list_oral_evaluations()
+    if explicit is not None:
+        reference = store_obj.get_oral_evaluation(explicit)
+        if reference is None:
+            _fail("oral_evaluation_not_found",
+                  "No existe la evaluación oral que quieres repetir: %s." % explicit,
+                  status=404)
+    else:
+        reference = None
+        for record in records:
+            if _assessment_of(record) and record.get("status") != "skipped":
+                reference = record
+                break
+        if reference is None:
+            for record in records:
+                if any(isinstance(task, dict) and task.get("sample")
+                       for task in record.get("tasks") or []):
+                    reference = record
+                    break
+        if reference is None and records:
+            reference = records[0]
+    if reference is None:
+        _fail("oral_evaluation_not_found",
+              "No hay ninguna evaluación oral que repetir todavía.", status=404)
+    reference = _ensure_tasks(copy.deepcopy(reference))
+    requested = None
+    for key in ("task_id", "task", "task_key", "function", "task_type", "focus",
+                "tarea"):
+        if body.get(key) is not None:
+            requested = body.get(key)
+            break
+    function_key = _pick_repeat_function(reference, requested)
+    fresh = _bool_value(body.get("new", body.get("force", False)), False)
+    if not fresh:
+        for record in records:
+            if (record.get("kind") in ("oral_repeat", "oral_reference_repeat")
+                    and record.get("reference_evaluation_id") == reference.get("id")
+                    and _record_function(record) == function_key
+                    and record.get("status") in ("in_progress", "paused", "failed")):
+                return _document(store_obj, _ensure_tasks(copy.deepcopy(record)))
+    record = _new_repeat_record(reference, function_key)
+    saved = _persist(store_obj, record, expected_version=0)
+    return _document(store_obj, saved)
+
+
+def _defer(store_obj, body, evaluator=None):
+    """Aplaza la invitación a repetir sin tocar el estado ni la referencia."""
+    doc = payload(store_obj, _resolve_evaluation_id(store_obj, body))
+    now = _now_ms()
+    invitation = doc.get("invitation") if isinstance(doc.get("invitation"), dict) else {}
+    invitation = copy.deepcopy(invitation)
+    invitation["deferred"] = True
+    invitation["deferred_at"] = now
+    invitation["when"] = "student_choice"
+    invitation["automatic"] = False
+    invitation["interrupts_conversation"] = False
+    doc["invitation"] = invitation
+    doc["deferred"] = True
+    doc["deferred_at"] = now
+    return doc
 
 
 def _start(store_obj, body, evaluator=None):
+    if _bool_value(body.get("repeat", body.get("repetir", False)), False) \
+            or any(body.get(key) for key in (
+                "reference_evaluation_id", "previous_evaluation_id", "repeat_of")):
+        return _repeat(store_obj, body, evaluator=evaluator)
     requested = None
     for key in ("evaluation_id", "oral_reference_id"):
         value = body.get(key)
@@ -1684,22 +3761,20 @@ def _start(store_obj, body, evaluator=None):
     if requested is not None:
         existing = store_obj.get_oral_evaluation(requested)
         if existing is not None:
-            return build_view(_ensure_tasks(existing),
-                              evaluation_count=_evaluation_count(store_obj))
+            return _document(store_obj, _ensure_tasks(copy.deepcopy(existing)))
         if len(requested) > 200:
             _fail("invalid_evaluation", "Identificador de evaluación demasiado largo.")
         record = _new_record(requested)
         saved = _persist(store_obj, record, expected_version=0)
-        return build_view(saved, evaluation_count=_evaluation_count(store_obj))
+        return _document(store_obj, saved)
     existing = store_obj.get_oral_evaluation()
     fresh = _bool_value(body.get("new", body.get("restart", body.get("restartar"))),
                         False)
     if existing is not None and not fresh:
-        return build_view(_ensure_tasks(existing),
-                          evaluation_count=_evaluation_count(store_obj))
+        return _document(store_obj, _ensure_tasks(copy.deepcopy(existing)))
     record = _new_record()
     saved = _persist(store_obj, record, expected_version=0)
-    return build_view(saved, evaluation_count=_evaluation_count(store_obj))
+    return _document(store_obj, saved)
 
 
 def _extract_speech(store_obj, body, *, spoken, turn):
@@ -1780,6 +3855,7 @@ def _submit(store_obj, body, evaluator=None):
         "sample": sample,
         "spoken": bool(spoken),
         "modality": "spoken" if spoken else "written",
+        "modality_family": task.get("modality_family") or TASK_MODALITY,
         "aids": int(aids),
         "aids_used": bool(aids),
         "answered_at": now,
@@ -1787,6 +3863,7 @@ def _submit(store_obj, body, evaluator=None):
         "error_detail": None,
         "feedback": [],
     })
+    task.update(_task_public_metadata(task))
     record["status"] = "in_progress"
     record["error_code"] = None
     record["error_detail"] = None
@@ -1797,16 +3874,16 @@ def _submit(store_obj, body, evaluator=None):
 def _pause(store_obj, body, evaluator=None):
     record = _get_record(store_obj, _resolve_evaluation_id(store_obj, body))
     if record.get("status") in ("completed", "skipped"):
-        return build_view(record, evaluation_count=_evaluation_count(store_obj))
+        return _document(store_obj, record)
     record["status"] = "paused"
     saved = _persist(store_obj, record)
-    return build_view(saved, evaluation_count=_evaluation_count(store_obj))
+    return _document(store_obj, saved)
 
 
 def _resume(store_obj, body, evaluator=None):
     record = _get_record(store_obj, _resolve_evaluation_id(store_obj, body))
     if record.get("status") in ("completed", "skipped"):
-        return build_view(record, evaluation_count=_evaluation_count(store_obj))
+        return _document(store_obj, record)
     samples = _samples_by_task(record)
     needs_evaluation = bool(samples) and (
         record.get("assessment") is None or record.get("status") == "failed"
@@ -1830,7 +3907,7 @@ def _resume(store_obj, body, evaluator=None):
         record["error_code"] = None
         record["error_detail"] = None
     saved = _persist(store_obj, record)
-    return build_view(saved, evaluation_count=_evaluation_count(store_obj))
+    return _document(store_obj, saved)
 
 
 def _skip(store_obj, body, evaluator=None):
@@ -1861,7 +3938,7 @@ def _skip(store_obj, body, evaluator=None):
                 "error_detail": None,
             })
         saved = _persist(store_obj, record)
-        return build_view(saved, evaluation_count=_evaluation_count(store_obj))
+        return _document(store_obj, saved)
     task = _find_task(record, task_id)
     had_sample = bool(task.get("sample"))
     task.update({
@@ -1891,7 +3968,7 @@ def _skip(store_obj, body, evaluator=None):
         record["assessment"] = None
         record["feedback"] = []
     saved = _persist(store_obj, record)
-    return build_view(saved, evaluation_count=_evaluation_count(store_obj))
+    return _document(store_obj, saved)
 
 
 def _assess(store_obj, body, evaluator=None):
@@ -1911,14 +3988,18 @@ def _assess(store_obj, body, evaluator=None):
 
 
 def handle(store_obj, body, evaluator=None) -> dict:
-    """Despacha las acciones HTTP de la referencia oral inicial (RF-36)."""
+    """Despacha las acciones HTTP de la referencia oral inicial (RF-36/RF-37)."""
     if not isinstance(body, dict):
         _fail("bad_request", "El cuerpo debe ser un objeto JSON.", status=400)
     action = _normalize(body.get("action") or body.get("op") or "get")
-    if action in ("", "get", "status", "view"):
+    if action in ("", "get", "status", "view", "history", "compare"):
         return payload(store_obj, _resolve_evaluation_id(store_obj, body))
     if action in ("start", "begin", "empezar"):
         return _start(store_obj, body, evaluator=evaluator)
+    if action in ("repeat", "retry", "repetir", "repeat_evaluation"):
+        return _repeat(store_obj, body, evaluator=evaluator)
+    if action in ("defer", "postpone", "aplazar", "later", "dismiss"):
+        return _defer(store_obj, body, evaluator=evaluator)
     if action in ("submit", "answer", "save", "respond", "guardar"):
         return _submit(store_obj, body, evaluator=evaluator)
     if action in ("pause", "pausar"):
