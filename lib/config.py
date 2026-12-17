@@ -15,6 +15,7 @@ STATIC = APP / "static"
 
 # Nota del registro cuando no se configura ninguna: vive con los datos y puede no existir.
 VAULT_NAME = "vault.md"
+STUDIO_DB = "studio.sqlite3"
 
 
 # Claves del LLM: la app no las guarda. Las toma de la variable de entorno o de un
@@ -64,6 +65,11 @@ def reports_dir() -> Path:
 
 def srs_path() -> Path:
     return data_dir() / "srs.json"
+
+
+def studio_path() -> Path:
+    """Base SQLite del estudio: siempre `<datos>/studio.sqlite3`."""
+    return data_dir() / STUDIO_DB
 
 
 def vault_path() -> Path:
