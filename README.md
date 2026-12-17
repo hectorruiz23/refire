@@ -60,7 +60,14 @@ resume las dificultades recurrentes por patrón estable, separa gramática, sele
 léxica y recursos discursivos, compara ventanas equivalentes de sesiones indicando la
 muestra y avisa cuando falta evidencia. Desde cada patrón se abren citas fechadas que
 llevan al turno de origen y permiten volver al mismo filtro; las sugerencias de estilo
-y las citas dudosas no se suman a los errores.
+y las citas dudosas no se suman a los errores. En Mi inglés y en el repaso de Hoy
+puedes recuperar una tarjeta de memoria por su id: ves la situación sin la expresión,
+respondes por voz o teclado y, si lo necesitas, pides pistas graduadas de significado,
+primera palabra y solución con ejemplo (en expresiones de una palabra se omite la
+primera palabra). Se separan la comunicación eficaz y la recuperación literal, se
+guardan primera respuesta, pista máxima y autoevaluación, y el acierto sin ayuda sube
+el nivel con los intervalos de siempre mientras el fallo o la ayuda vuelven a 10
+minutos; abandonar antes de responder no modifica la tarjeta.
 
 El estudio guarda tus conversaciones, revisiones, expresiones y preferencias en SQLite
 (`REFIRE_DATA/studio.sqlite3`), dentro del equipo. Al abrir la app por primera vez en un
@@ -248,6 +255,7 @@ lib/srs.py             mazo, repetición espaciada, agregados por patrón
 lib/planner.py         planificador determinista de la siguiente práctica (RF-27)
 lib/planner_policy.py  política de prioridad, duraciones y desempates de RF-27
 lib/oral_reference.py  referencia oral inicial opcional y rúbrica MCER (RF-36)
+lib/recall.py          recuperación con pistas graduadas y calendario de Mi inglés (RF-29)
 lib/audio.py           multipart + faster-whisper opcional + pausas en WAV
 lib/speech.py          medición local del habla: voz, pausas y ritmo (docs/speech-metrics.md)
 lib/shadow.py          banco de frases, tomas y llamada al analizador (curvas)

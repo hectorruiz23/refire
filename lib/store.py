@@ -490,6 +490,39 @@ class StudioStore:
                 conn.execute(
                     "ALTER TABLE cards ADD COLUMN alternatives TEXT NOT NULL DEFAULT '[]'"
                 )
+            # RF-29: intentos de recuperación de una tarjeta con pistas graduadas.
+            # Guarda pistas pedidas, primera respuesta y autoevaluación; el
+            # vencimiento de la tarjeta solo cambia al finalizar una respuesta.
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS recall_attempts ("
+                "id TEXT PRIMARY KEY, "
+                "card_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE, "
+                "status TEXT NOT NULL DEFAULT 'open' "
+                "CHECK (status IN ('open', 'answered', 'abandoned')), "
+                "first_answer TEXT NOT NULL DEFAULT '', "
+                "final_answer TEXT NOT NULL DEFAULT '', "
+                "max_clue INTEGER NOT NULL DEFAULT 0 CHECK (max_clue >= 0 AND max_clue <= 3), "
+                "communication INTEGER NOT NULL DEFAULT 0 CHECK (communication IN (0, 1)), "
+                "literal INTEGER NOT NULL DEFAULT 0 CHECK (literal IN (0, 1)), "
+                "solution_shown INTEGER NOT NULL DEFAULT 0 CHECK (solution_shown IN (0, 1)), "
+                "self_assessment TEXT NOT NULL DEFAULT '', "
+                "outcome TEXT, "
+                "evidence_id TEXT, "
+                "due_before INTEGER, "
+                "due_after INTEGER, "
+                "level_before INTEGER, "
+                "level_after INTEGER, "
+                "interval_days INTEGER, "
+                "created_at INTEGER NOT NULL, "
+                "updated_at INTEGER NOT NULL, "
+                "answered_at INTEGER, "
+                "version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1)"
+                ")"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_recall_attempts_card "
+                "ON recall_attempts(card_id, updated_at DESC, id DESC)"
+            )
 
     def schema_versions(self) -> list[int]:
         """Versiones de esquema aplicadas, en orden."""
@@ -1705,11 +1738,254 @@ class StudioStore:
             )
             return cursor.rowcount > 0
 
+    # --- recuperación con pistas graduadas (RF-29) -------------------------
+
+    @staticmethod
+    def _recall_attempt_row(conn, attempt_id):
+        return conn.execute(
+            "SELECT * FROM recall_attempts WHERE id = ?", (attempt_id,)
+        ).fetchone()
+
+    @staticmethod
+    def _recall_attempt_out(row) -> dict:
+        item = dict(row)
+        for key in ("communication", "literal", "solution_shown"):
+            item[key] = bool(item.get(key))
+        raw = item.get("self_assessment")
+        if isinstance(raw, str) and raw.strip():
+            try:
+                parsed = json.loads(raw)
+            except (TypeError, json.JSONDecodeError):
+                parsed = None
+            item["self_assessment"] = parsed if isinstance(parsed, dict) else None
+        else:
+            item["self_assessment"] = None
+        return item
+
+    @staticmethod
+    def _encode_self_assessment(value) -> str:
+        if value is None:
+            return ""
+        if not isinstance(value, dict):
+            raise InvalidRecord("La autoevaluación debe ser un objeto.")
+        try:
+            return json.dumps(value, ensure_ascii=False, sort_keys=True)
+        except (TypeError, ValueError) as exc:
+            raise InvalidRecord("La autoevaluación no es JSON válido.") from exc
+
+    def _save_recall_attempt(self, conn, data: dict, expected_version=None) -> dict:
+        if not isinstance(data, dict):
+            raise InvalidRecord("El intento de recuperación debe ser un objeto.")
+        attempt_id = data.get("id")
+        if attempt_id is None:
+            attempt_id = uuid.uuid4().hex
+        attempt_id = _identifier(attempt_id, "id")
+        existing = self._recall_attempt_row(conn, attempt_id)
+        status = data.get("status")
+        if status is not None and status not in ("open", "answered", "abandoned"):
+            raise InvalidRecord("El estado del intento no es válido.")
+        max_clue = data.get("max_clue")
+        if max_clue is not None:
+            max_clue = _non_negative_int(max_clue, "max_clue")
+            if max_clue > 3:
+                raise InvalidRecord("La pista máxima debe estar entre 0 y 3.")
+        if existing is None:
+            if expected_version is not None and int(expected_version) != 0:
+                raise VersionConflict("recall_attempt", attempt_id, expected_version, None)
+            card_id = _identifier(data.get("card_id"), "card_id")
+            if self._card_row(conn, card_id) is None:
+                raise InvalidRecord("El intento necesita una tarjeta existente.")
+            created_at = _timestamp(data.get("created_at"))
+            values = {
+                "id": attempt_id,
+                "card_id": card_id,
+                "status": status or "open",
+                "first_answer": _text(data.get("first_answer"), "first_answer"),
+                "final_answer": _text(data.get("final_answer"), "final_answer"),
+                "max_clue": 0 if max_clue is None else max_clue,
+                "communication": 1 if data.get("communication") else 0,
+                "literal": 1 if data.get("literal") else 0,
+                "solution_shown": 1 if data.get("solution_shown") else 0,
+                "self_assessment": self._encode_self_assessment(data.get("self_assessment")),
+                "outcome": _optional_text(data.get("outcome"), "outcome"),
+                "evidence_id": _optional_text(data.get("evidence_id"), "evidence_id"),
+                "due_before": (_optional_timestamp(data.get("due_before"))
+                               if data.get("due_before") is not None else None),
+                "due_after": (_optional_timestamp(data.get("due_after"))
+                              if data.get("due_after") is not None else None),
+                "level_before": (_non_negative_int(data.get("level_before"), "level_before")
+                                 if data.get("level_before") is not None else None),
+                "level_after": (_non_negative_int(data.get("level_after"), "level_after")
+                                if data.get("level_after") is not None else None),
+                "interval_days": (_non_negative_int(data.get("interval_days"), "interval_days")
+                                  if data.get("interval_days") is not None else None),
+                "created_at": created_at,
+                "updated_at": _timestamp(data.get("updated_at"), created_at),
+                "answered_at": (_optional_timestamp(data.get("answered_at"))
+                                if data.get("answered_at") is not None else None),
+                "version": 1,
+            }
+            conn.execute(
+                "INSERT INTO recall_attempts (id, card_id, status, first_answer, "
+                "final_answer, max_clue, communication, literal, solution_shown, "
+                "self_assessment, outcome, evidence_id, due_before, due_after, "
+                "level_before, level_after, interval_days, created_at, updated_at, "
+                "answered_at, version) VALUES (:id, :card_id, :status, :first_answer, "
+                ":final_answer, :max_clue, :communication, :literal, :solution_shown, "
+                ":self_assessment, :outcome, :evidence_id, :due_before, :due_after, "
+                ":level_before, :level_after, :interval_days, :created_at, :updated_at, "
+                ":answered_at, :version)",
+                values,
+            )
+            return {"id": attempt_id, "status": "created", "version": 1}
+        current = existing["version"]
+        if expected_version is not None and int(expected_version) != current:
+            raise VersionConflict("recall_attempt", attempt_id, expected_version, current)
+        self_assessment = (
+            self._encode_self_assessment(data["self_assessment"])
+            if "self_assessment" in data else existing["self_assessment"]
+        )
+        values = {
+            "id": attempt_id,
+            "card_id": existing["card_id"],
+            "status": status or existing["status"],
+            "first_answer": _text(
+                data.get("first_answer", existing["first_answer"]), "first_answer"
+            ),
+            "final_answer": _text(
+                data.get("final_answer", existing["final_answer"]), "final_answer"
+            ),
+            "max_clue": (max_clue if max_clue is not None else existing["max_clue"]),
+            "communication": (1 if data.get("communication") else 0)
+            if "communication" in data else existing["communication"],
+            "literal": (1 if data.get("literal") else 0)
+            if "literal" in data else existing["literal"],
+            "solution_shown": (1 if data.get("solution_shown") else 0)
+            if "solution_shown" in data else existing["solution_shown"],
+            "self_assessment": self_assessment,
+            "outcome": (_optional_text(data["outcome"], "outcome")
+                        if "outcome" in data else existing["outcome"]),
+            "evidence_id": (_optional_text(data["evidence_id"], "evidence_id")
+                            if "evidence_id" in data else existing["evidence_id"]),
+            "due_before": (_optional_timestamp(data["due_before"])
+                           if "due_before" in data else existing["due_before"]),
+            "due_after": (_optional_timestamp(data["due_after"])
+                          if "due_after" in data else existing["due_after"]),
+            "level_before": (_non_negative_int(data["level_before"], "level_before")
+                             if "level_before" in data else existing["level_before"]),
+            "level_after": (_non_negative_int(data["level_after"], "level_after")
+                            if "level_after" in data else existing["level_after"]),
+            "interval_days": (_non_negative_int(data["interval_days"], "interval_days")
+                              if "interval_days" in data else existing["interval_days"]),
+            "updated_at": _timestamp(data.get("updated_at")),
+            "answered_at": (_optional_timestamp(data["answered_at"])
+                            if "answered_at" in data else existing["answered_at"]),
+            "version": current + 1,
+        }
+        conn.execute(
+            "UPDATE recall_attempts SET status=:status, first_answer=:first_answer, "
+            "final_answer=:final_answer, max_clue=:max_clue, "
+            "communication=:communication, literal=:literal, "
+            "solution_shown=:solution_shown, self_assessment=:self_assessment, "
+            "outcome=:outcome, evidence_id=:evidence_id, due_before=:due_before, "
+            "due_after=:due_after, level_before=:level_before, "
+            "level_after=:level_after, interval_days=:interval_days, "
+            "updated_at=:updated_at, answered_at=:answered_at, version=:version "
+            "WHERE id=:id AND version=:current",
+            {**values, "current": current},
+        )
+        return {"id": attempt_id, "status": "updated", "version": current + 1}
+
+    def save_recall_attempt(self, data: dict, expected_version=None) -> dict:
+        try:
+            with self._write() as conn:
+                return self._save_recall_attempt(conn, data, expected_version)
+        except sqlite3.IntegrityError as exc:
+            raise InvalidRecord(str(exc)) from exc
+
+    def get_recall_attempt(self, attempt_id: str):
+        with self._read() as conn:
+            row = self._recall_attempt_row(conn, attempt_id)
+            return self._recall_attempt_out(row) if row is not None else None
+
+    def list_recall_attempts(self, card_id=None, status=None) -> list[dict]:
+        with self._read() as conn:
+            clauses = []
+            params = []
+            if card_id is not None:
+                clauses.append("card_id = ?")
+                params.append(card_id)
+            if status is not None:
+                clauses.append("status = ?")
+                params.append(status)
+            where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+            rows = conn.execute(
+                "SELECT * FROM recall_attempts" + where
+                + " ORDER BY updated_at DESC, created_at DESC, id DESC",
+                params,
+            ).fetchall()
+            return [self._recall_attempt_out(row) for row in rows]
+
+    def delete_recall_attempt(self, attempt_id: str) -> bool:
+        with self._write() as conn:
+            cursor = conn.execute(
+                "DELETE FROM recall_attempts WHERE id = ?", (attempt_id,)
+            )
+            return cursor.rowcount > 0
+
+    def finalize_recall(self, attempt_id: str, attempt_data: dict, card_data: dict,
+                        evidence_data: dict, card_expected_version=None) -> dict:
+        """Cierra un intento, actualiza vencimiento y guarda evidencia en una transacción.
+
+        Repetir el mismo intento ya cerrado devuelve el resultado original sin
+        volver a tocar la tarjeta ni duplicar la evidencia.
+        """
+        try:
+            with self._write() as conn:
+                row = self._recall_attempt_row(conn, attempt_id)
+                if row is None:
+                    raise InvalidRecord("No existe el intento de recuperación.")
+                if row["status"] == "answered":
+                    evidence_row = self._evidence_row(conn, row["evidence_id"])
+                    card_row = self._card_row(conn, row["card_id"])
+                    return {
+                        "status": "exists",
+                        "attempt": self._recall_attempt_out(row),
+                        "card": self._card_out(card_row) if card_row is not None else None,
+                        "evidence": (self._evidence_out(evidence_row)
+                                     if evidence_row is not None else None),
+                        "evidence_created": False,
+                    }
+                saved_attempt = self._save_recall_attempt(
+                    conn, attempt_data, expected_version=row["version"]
+                )
+                saved_card = self._save_card(
+                    conn, card_data, expected_version=card_expected_version
+                )
+                saved_evidence = self._save_evidence(
+                    conn, evidence_data, dedupe=True
+                )
+                attempt_row = self._recall_attempt_row(conn, saved_attempt["id"])
+                card_row = self._card_row(conn, card_data["id"])
+                evidence_row = self._evidence_row(conn, saved_evidence["id"])
+                return {
+                    "status": "finalized",
+                    "attempt": self._recall_attempt_out(attempt_row),
+                    "card": self._card_out(card_row) if card_row is not None else None,
+                    "card_version": saved_card["version"],
+                    "evidence": (self._evidence_out(evidence_row)
+                                 if evidence_row is not None else None),
+                    "evidence_created": saved_evidence["status"] == "created",
+                }
+        except sqlite3.IntegrityError as exc:
+            raise InvalidRecord(str(exc)) from exc
+
     def clear_state(self) -> None:
         """Vacía todas las tablas del estudio en una sola transacción."""
         with self._write() as conn:
             conn.execute("DELETE FROM oral_evaluations")
             conn.execute("DELETE FROM evidence")
+            conn.execute("DELETE FROM recall_attempts")
             conn.execute("DELETE FROM job_meta")
             conn.execute("DELETE FROM jobs")
             conn.execute("DELETE FROM reviews")

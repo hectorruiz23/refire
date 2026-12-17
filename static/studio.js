@@ -33,6 +33,8 @@ let nextLoading = null;
 let nextFailedKey = null;
 let proposalIndex = 0;
 let dueRefreshTimer = null;
+let recall = {cardId:'', from:'', doc:null, draft:'', loading:null, loaded:null,
+  failed:null, error:'', recorder:null, timer:null};
 const watched = new Set();
 const route = () => location.hash.slice(1).split('?')[0] || 'home';
 const hashParams = () => new URLSearchParams(location.hash.split('?')[1] || '');
@@ -978,6 +980,233 @@ function scheduleDueRefresh() {
     } else scheduleDueRefresh();
   }, delay);
 }
+function recallCardId() {
+  const params = hashParams();
+  return params.get('card') || params.get('id') || '';
+}
+function recallHash(cardId, from = '') {
+  const query = new URLSearchParams();
+  query.set('card', cardId);
+  if (from) query.set('from', from);
+  return '#recall?' + query.toString();
+}
+function openRecall(cardId, from = '') {
+  if (!cardId) return;
+  endRecallRecording(true);
+  silence();
+  recall = {cardId, from, doc:null, draft:'', loading:null, loaded:null,
+    failed:null, error:'', recorder:null, timer:null};
+  const hash = recallHash(cardId, from);
+  if (location.hash === hash) render();
+  else location.hash = hash;
+  window.scrollTo(0, 0);
+}
+function applyRecallPayload(payload) {
+  const doc = payload?.recall && typeof payload.recall === 'object' ? payload.recall : payload;
+  if (!doc || typeof doc !== 'object') return;
+  if (recall.cardId && doc.card_id && doc.card_id !== recall.cardId) return;
+  recall.doc = doc;
+  const updated = payload?.card || doc.card;
+  if (updated && updated.id) {
+    const stored = cardToLocal(updated);
+    const index = db.cards.findIndex(card => card.id === stored.id);
+    if (index >= 0) db.cards[index] = {...db.cards[index], ...stored};
+    else db.cards.push(stored);
+    versions.cards = versions.cards || {};
+    if (updated.version != null) versions.cards[stored.id] = updated.version;
+    if (serverState && Array.isArray(serverState.cards)) {
+      const row = serverState.cards.findIndex(card => card.id === stored.id);
+      if (row >= 0) serverState.cards[row] = {...serverState.cards[row], ...updated};
+    }
+    invalidatePlanner();
+  }
+}
+async function ensureRecall() {
+  if (route() !== 'recall') return;
+  const cardId = recallCardId();
+  if (!cardId) {
+    recall.failed = '';
+    recall.error = 'Falta la tarjeta que quieres recuperar.';
+    return;
+  }
+  if (recall.doc && recall.doc.card_id === cardId && recall.loaded === cardId) return;
+  if (recall.loading === cardId) return;
+  if (recall.failed === cardId) return;
+  recall.loading = cardId;
+  recall.cardId = cardId;
+  try {
+    const payload = await fetchJson('/api/studio/recall?card_id=' + encodeURIComponent(cardId));
+    if (route() !== 'recall' || recallCardId() !== cardId) return;
+    recall.doc = null;
+    applyRecallPayload(payload);
+    recall.loaded = cardId;
+    recall.failed = null;
+  } catch (error) {
+    recall.failed = cardId;
+    recall.error = error.message || 'No se pudo abrir la tarjeta.';
+  } finally {
+    if (recall.loading === cardId) recall.loading = null;
+    if (route() === 'recall' && recallCardId() === cardId) render();
+  }
+}
+function recallBackHash() {
+  const from = hashParams().get('from') || recall.from || '';
+  return from === 'home' ? '#home' : '#library';
+}
+function recallBackLabel() {
+  return recallBackHash() === '#home' ? 'Volver a Hoy' : 'Volver a Mi inglés';
+}
+function recallResultMessage(attempt, result) {
+  const clue = Number(attempt.max_clue) || 0;
+  if (result.ok) return 'Recuperación literal sin ayuda.';
+  if (result.kind === 'assisted' && (attempt.solution_shown || clue >= 3)) {
+    return 'Solución mostrada: cuenta como uso asistido, nunca como acierto espontáneo.';
+  }
+  if (result.kind === 'assisted') return 'Uso asistido: necesitaste una pista para recordarla.';
+  if (result.communication) return 'Comunicaste la idea con otras palabras, pero falta recuperar la expresión literal.';
+  return 'Todavía no recuperaste la expresión; queda programado un repaso.';
+}
+function recallView() {
+  const cardId = recallCardId();
+  const back = recallBackHash();
+  const backLabel = recallBackLabel();
+  const doc = recall.doc && recall.doc.card_id === cardId ? recall.doc : null;
+  if (!doc) {
+    if (recall.failed === cardId || (!cardId)) {
+      return `<div class="narrow recall-view"><h1>No se pudo abrir la tarjeta</h1>
+        <div class="card"><p>${esc(recall.error || 'La tarjeta indicada no está disponible.')}</p>
+        <div class="actions"><a class="button primary" href="${esc(back)}">${esc(backLabel)}</a></div></div></div>`;
+    }
+    return `<div class="narrow recall-view" aria-busy="true"><h1>Recuperar de memoria</h1>
+      <div class="card"><p class="sub">Cargando la situación…</p></div></div>`;
+  }
+  const attempt = doc.attempt && typeof doc.attempt === 'object' ? doc.attempt : {};
+  const situation = `<section class="card recall-situation-card">
+    <div class="planner-head">${tag('Recuperación de vocabulario')}<span class="badge">${esc(clueLabel(attempt.max_clue))}</span></div>
+    <h1>Recuperar de memoria</h1>
+    <p class="sub">Lee la situación y escribe o di la expresión en inglés sin mirar la solución.</p>
+    <h2>Situación</h2>
+    <p class="recall-situation">${esc(doc.situation)}</p>
+    <div class="actions">${button('Escuchar situación','recall-listen')}</div>
+  </section>`;
+  if (attempt.status === 'answered') {
+    const result = doc.result || {};
+    const solution = doc.solution || {};
+    const self = attempt.self_assessment && typeof attempt.self_assessment === 'object'
+      ? attempt.self_assessment : {};
+    const retrieval = self.retrieval;
+    const assessmentText = retrieval === true ? 'Autoevaluación guardada: lo recordé.'
+      : retrieval === false ? 'Autoevaluación guardada: necesito repasar.'
+      : 'Sin autoevaluación todavía.';
+    return `<div class="narrow recall-view" data-card="${esc(doc.card_id)}">
+      ${situation}
+      <section class="card recall-result" id="recall-result">
+        <div class="planner-head">${tag('Resultado')}<span class="badge">${esc(evidenceKindLabel(result.kind || 'recognition'))}</span></div>
+        <p class="recall-feedback" role="status">${esc(recallResultMessage(attempt, result))}</p>
+        ${attempt.first_answer ? `<p><b>Primera respuesta:</b> <span lang="en">${esc(attempt.first_answer)}</span></p>` : ''}
+        ${attempt.final_answer && attempt.final_answer !== attempt.first_answer
+          ? `<p><b>Respuesta final:</b> <span lang="en">${esc(attempt.final_answer)}</span></p>` : ''}
+        <h2>Solución completa</h2>
+        <p lang="en"><strong>${esc(solution.phrase || '')}</strong></p>
+        <p class="recall-example" lang="en">${esc(solution.example || '')}</p>
+        <p class="sub">Pista máxima: ${esc(clueLabel(attempt.max_clue))} · Próximo repaso: ${esc(when(attempt.due_after))}</p>
+        <div class="recall-assessment">
+          <h3>Autoevaluación</h3>
+          <p class="sub">¿Recordabas la expresión de memoria?</p>
+          <div class="actions" role="group" aria-label="Autoevaluación">
+            ${button('Sí, lo recordé','recall-assess','yes', retrieval === true)}
+            ${button('Necesito repasar','recall-assess','no', retrieval === false)}
+          </div>
+          <p class="sub">${esc(assessmentText)}</p>
+        </div>
+        <div class="actions">
+          <a class="button primary" href="${esc(back)}">${esc(backLabel)}</a>
+          ${button('Practicar otra vez','recall-new')}
+        </div>
+      </section>
+    </div>`;
+  }
+  const evaluation = doc.evaluation || {};
+  const hint = doc.current_hint;
+  const hintHtml = hint ? `<section class="card recall-hint" id="recall-hint">
+    <div class="planner-head">${tag(hint.label || 'Pista')}<span class="badge">Nivel ${Number(hint.level) || 0}</span></div>
+    <p class="recall-hint-text">${esc(hint.text || '')}</p>
+    ${hint.kind === 'solution' && hint.example ? `<p class="recall-example" lang="en">${esc(hint.example)}</p>` : ''}
+  </section>` : '';
+  const feedback = doc.needs_retrieval ? `<div class="card recall-feedback-card" role="status">
+    <p>${evaluation.communication
+      ? 'Esa formulación comunica la idea con otras palabras, pero no es la expresión objetivo. Intenta recuperar la expresión literal de memoria.'
+      : 'Todavía no recuperaste la expresión objetivo. Intenta de nuevo o pide una pista.'}</p>
+    ${attempt.first_answer ? `<p><small>Primera respuesta guardada:</small> <span lang="en">${esc(attempt.first_answer)}</span></p>` : ''}
+  </div>` : '';
+  const hintsList = Array.isArray(doc.hints) ? doc.hints.map(item => item.label).join(' → ') : '';
+  const nextHint = Number(attempt.max_clue || 0) < 3
+    ? button('Pedir pista','recall-hint') : '';
+  return `<div class="narrow recall-view" data-card="${esc(doc.card_id)}">
+    ${situation}
+    ${hintHtml}
+    ${feedback}
+    <section class="card recall-answer-card">
+      <label for="recall-answer">Tu respuesta en inglés</label>
+      <textarea id="recall-answer" maxlength="3900" aria-label="Tu respuesta en inglés"
+        placeholder="Habla o escribe la expresión en inglés…">${esc(recall.draft)}</textarea>
+      <div class="actions">
+        ${button('● Grabar','recall-mic')}${button('Enviar respuesta','recall-submit','',true)}${nextHint}${button('No lo recuerdo','recall-finish')}${button('Abandonar','recall-abandon')}
+      </div>
+      <small>Si falla el micrófono puedes escribir tu respuesta. Pistas disponibles: ${esc(hintsList)}</small>
+    </section>
+  </div>`;
+}
+function endRecallRecording(cancel=false) {
+  if (!recall.recorder) return;
+  clearTimeout(recall.timer);
+  if (cancel) recall.recorder.onstop = null;
+  recall.recorder.stop();
+  recall.recorder.stream.getTracks().forEach(t=>t.stop());
+  recall.recorder = null;
+}
+async function recallMic() {
+  if (recall.recorder) return endRecallRecording();
+  if (!navigator.mediaDevices || !window.MediaRecorder) {
+    throw Error('Micrófono no disponible. Escribe tu respuesta en el cuadro de texto.');
+  }
+  let stream;
+  try { stream = await navigator.mediaDevices.getUserMedia({audio:true}); }
+  catch { throw Error('No se pudo usar el micrófono. Escribe tu respuesta en el cuadro de texto.'); }
+  const cardId = recallCardId();
+  if (route() !== 'recall' || recallCardId() !== cardId) {
+    stream.getTracks().forEach(t=>t.stop());
+    return;
+  }
+  try {
+    const chunks = [];
+    const recorder = new MediaRecorder(stream);
+    recall.recorder = recorder;
+    recorder.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
+    recorder.onstop = () => run(async()=>{
+      recall.recorder = null;
+      render();
+      const result = await request('listen', new Blob(chunks, {type:chunks[0]?.type || 'audio/webm'}));
+      const text = result.text || '';
+      if (!text.trim()) throw Error('No se distinguió ninguna palabra. Escribe tu respuesta.');
+      recall.draft = [recall.draft, text].filter(Boolean).join(' ');
+      render();
+      if ($('recall-answer')) $('recall-answer').focus();
+    }, 'Transcribiendo tu voz…');
+    recorder.start();
+    recall.timer = setTimeout(()=>endRecallRecording(), 90000);
+    $('panel').querySelectorAll('button,textarea').forEach(el=>{
+      if (el.dataset.action === 'recall-mic') {
+        el.classList.add('recording');
+        el.textContent = '■ Terminar grabación';
+      } else el.disabled = true;
+    });
+  } catch (error) {
+    stream.getTracks().forEach(t=>t.stop());
+    recall.recorder = null;
+    throw error;
+  }
+}
 function home() {
   const focus = db.history.length ? db.history[0].focus : '';
   return `<div class="row"><h1>¿Hablamos en inglés?</h1>${button('Hablar con Sam','tutor')}</div>
@@ -1173,7 +1402,9 @@ function originLabel(origin) {
   const labels = {
     observed: 'Observado en tu turno', clue: 'Con pista', interlocutor: 'Repetición del interlocutor',
     declared: 'Declarado al terminar', valid_alternative: 'Alternativa válida',
-    session_target: 'Práctica solicitada', manual: 'Añadida a mano'
+    session_target: 'Práctica solicitada', manual: 'Añadida a mano',
+    recall_card: 'Recuperación en tarjeta', solution_shown: 'Solución mostrada',
+    formulation: 'Formulación alternativa'
   };
   return labels[origin] || String(origin || 'Sin origen');
 }
@@ -1398,7 +1629,7 @@ function library() {
       ${editingEvidence === 'new::'+c.id ? evidenceEditor(c, null) : ''}
       <div class="actions">${button('Añadir evidencia','evidence-new',c.id)}</div>
     </details>
-    <div class="actions">${button('Practicar','recall',i)}${button('Editar','edit',i)}${button('Eliminar','remove',i)}</div></article>`).join('')}`;
+    <div class="actions">${button('Recuperar de memoria','recall',i)}${button('Editar','edit',i)}${button('Eliminar','remove',i)}</div></article>`).join('')}`;
 }
 const progressDimensionLabels = {repertoire:'Repertorio', precision:'Precisión', interaction:'Interacción',
   coherence:'Coherencia', fluency:'Fluidez'};
@@ -2153,7 +2384,7 @@ function render() {
   }
   const page = route();
   updateBadge();
-  const pages = {home,practice,library,progress,settings,chat};
+  const pages = {home,practice,library,progress,settings,chat,recall:recallView};
   document.querySelectorAll('nav a').forEach(a=>a.classList.toggle('active',a.hash.slice(1).split('?')[0]===page));
   $('view').innerHTML = '<fieldset id="panel">'+(Object.hasOwn(pages,page)?pages[page]:home)()+'</fieldset>';
   $('panel').disabled = busy;
@@ -2165,7 +2396,17 @@ function render() {
   }
   if (route()==='home') { void ensureNext(); scheduleDueRefresh(); }
   else { clearTimeout(dueRefreshTimer); dueRefreshTimer = null; }
+  if (route()==='recall') void ensureRecall();
   if ($('filter')) $('filter').onchange = e=>{filter=e.target.value;render();};
+  if ($('recall-answer')) {
+    $('recall-answer').oninput = e=>{ recall.draft = e.target.value; };
+    $('recall-answer').onkeydown = e=>{
+      if (e.key==='Enter' && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        $('panel').querySelector('[data-action=recall-submit]')?.click();
+      }
+    };
+  }
   if ($('draft')) {
     $('draft').oninput = e=>{
       if (!db.current) return;
@@ -2712,9 +2953,7 @@ async function act(action,id) {
         const index = db.cards.findIndex(card => card.id === plan.card_id ||
           (plan.phrase && card.phrase.toLowerCase() === String(plan.phrase).toLowerCase()));
         if (index < 0) throw Error('Esa expresión ya no está en Mi inglés.');
-        const card = db.cards[index];
-        return tutor(card.cue, 'Recupera la expresión de memoria. Al terminar podrás comprobarla.',
-          {target: card.phrase, hint: card.phrase});
+        return openRecall(db.cards[index].id, 'home');
       }
       if (plan.kind === 'scene') {
         const index = Number.isInteger(plan.scene_index) ? plan.scene_index
@@ -2849,7 +3088,89 @@ async function act(action,id) {
       if (!corrected) throw Error('Escribe el texto corregido.');
       return observe(id,'correct',{corrected});
     }
-    case 'recall': return tutor(c.cue,'Recupera la expresión de memoria. Al terminar podrás comprobarla.',{target:c.phrase,hint:c.phrase});
+    case 'recall': return openRecall(c.id, 'library');
+    case 'recall-listen':
+      if (recall.doc && recall.doc.situation) return speak(recall.doc.situation);
+      return;
+    case 'recall-mic': return recallMic();
+    case 'recall-hint': {
+      const doc = recall.doc;
+      if (!doc?.attempt?.id) throw Error('La tarjeta todavía no está lista.');
+      const payload = await fetchJson('/api/studio/recall', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({action:'hint', attempt_id:doc.attempt.id, card_id:doc.card_id})
+      });
+      applyRecallPayload(payload);
+      return render();
+    }
+    case 'recall-submit': {
+      const doc = recall.doc;
+      if (!doc?.attempt?.id) throw Error('La tarjeta todavía no está lista.');
+      const field = $('recall-answer');
+      const answer = (field ? field.value : recall.draft || '').trim();
+      if (!answer) throw Error('Escribe o graba una respuesta.');
+      const payload = await fetchJson('/api/studio/recall', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({action:'answer', attempt_id:doc.attempt.id, card_id:doc.card_id, answer})
+      });
+      recall.draft = '';
+      applyRecallPayload(payload);
+      if (payload.needs_retrieval) notice('Respuesta guardada. Intenta recuperar la expresión de memoria.');
+      else notice(payload.duplicate ? 'Este intento ya estaba guardado.' : 'Respuesta registrada.');
+      return render();
+    }
+    case 'recall-assess': {
+      const doc = recall.doc;
+      if (!doc?.attempt?.id) throw Error('La tarjeta todavía no está lista.');
+      const payload = await fetchJson('/api/studio/recall', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({action:'assess', attempt_id:doc.attempt.id, card_id:doc.card_id,
+          self_assessment:{communication:!!doc.attempt.communication, retrieval:id==='yes'}})
+      });
+      applyRecallPayload(payload);
+      notice('Autoevaluación guardada.');
+      return render();
+    }
+    case 'recall-finish': {
+      const doc = recall.doc;
+      if (!doc?.attempt?.id) throw Error('La tarjeta todavía no está lista.');
+      const field = $('recall-answer');
+      const answer = (field ? field.value : recall.draft || '').trim();
+      const body = {action:'finish', attempt_id:doc.attempt.id, card_id:doc.card_id,
+        self_assessment:{communication:!!doc.attempt.communication, retrieval:false}};
+      if (answer) body.answer = answer;
+      const payload = await fetchJson('/api/studio/recall', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify(body)
+      });
+      recall.draft = '';
+      applyRecallPayload(payload);
+      notice(payload.abandoned ? 'Intento abandonado sin cambiar la tarjeta.' : 'Repaso registrado para volver a intentarlo.');
+      return render();
+    }
+    case 'recall-abandon': {
+      const doc = recall.doc;
+      if (!doc?.attempt?.id) return go(recallBackHash().slice(1));
+      if (!confirm('¿Abandonar este repaso? La tarjeta no cambia.')) return;
+      await fetchJson('/api/studio/recall', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({action:'abandon', attempt_id:doc.attempt.id, card_id:doc.card_id})
+      });
+      recall.doc = null; recall.draft = ''; recall.loaded = null;
+      recall.failed = null; recall.error = '';
+      return go(recallBackHash().slice(1));
+    }
+    case 'recall-new': {
+      const doc = recall.doc;
+      if (!doc?.card_id) return;
+      const payload = await fetchJson('/api/studio/recall', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({action:'start', card_id:doc.card_id, force_new:true})
+      });
+      recall.draft = '';
+      applyRecallPayload(payload);
+      return render();
+    }
     case 'edit': {
       const phrase=prompt('Expresión',c.phrase)?.trim();
       const cue=phrase && prompt('Situación',c.cue)?.trim();
@@ -2958,8 +3279,13 @@ $('view').addEventListener('toggle', e=>{
 },true);
 window.onhashchange=()=>{
   endRecording(true);
+  endRecallRecording(true);
   if (route()!=='chat') silence();
   if (!busy) notice();
+  if (route()!=='recall') {
+    recall.doc = null; recall.draft = ''; recall.loaded = null;
+    recall.failed = null; recall.error = '';
+  }
   if (route()==='progress') { progressLoadedKey = null; progressFailedKey = null; }
   if (route()==='home') invalidatePlanner();
   render();
@@ -2967,6 +3293,7 @@ window.onhashchange=()=>{
 };
 window.onpagehide=()=>{
   endRecording(true);
+  endRecallRecording(true);
   silence();
   for (const source of subscriptions) source.close();
   subscriptions.clear();

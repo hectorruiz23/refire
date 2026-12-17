@@ -11,7 +11,7 @@ import json
 import time
 from collections import OrderedDict
 
-from . import evidence, observations, oral_reference, planner, progress, recurrence, store
+from . import evidence, observations, oral_reference, planner, progress, recall, recurrence, store
 
 MAX_TEXT = 4000
 MAX_LONG_TEXT = 10000
@@ -105,6 +105,16 @@ class InvalidQuery(StudioError):
 class PlannerUnavailable(StudioError):
     code = "planner_unavailable"
     status = 500
+
+
+class InvalidRecall(StudioError):
+    code = "invalid_recall"
+    status = 422
+
+
+class RecallNotFound(StudioError):
+    code = "recall_not_found"
+    status = 404
 
 
 def _now_ms() -> int:
@@ -2027,6 +2037,472 @@ def add_card(store_obj, body: dict) -> dict:
         "duplicate": result["status"] == "exists",
         "version": result["version"],
     }
+
+
+# --- recuperación con pistas graduadas (RF-29) ------------------------------
+
+
+def _recall_clock(value):
+    if value is None or value == "":
+        return _now_ms()
+    try:
+        return evidence.parse_time(value)
+    except ValueError as exc:
+        raise InvalidRecall("La fecha del intento no es válida.") from exc
+
+
+def _recall_text(value, label, *, limit=MAX_TEXT, required=False):
+    return _text(value, label, limit=limit, exc=InvalidRecall, required=required).strip()
+
+
+def _recall_card_bundle(store_obj, card_id):
+    card = store_obj.get_card(card_id)
+    if card is None:
+        return None
+    summary, records = _card_evidence_bundle(store_obj, card_id)
+    out = dict(card)
+    out["evidence"] = records
+    out["summary"] = summary
+    out["evidence_summary"] = summary
+    return out
+
+
+def _recall_attempt_result(attempt, evidence_row=None):
+    if not isinstance(attempt, dict) or attempt.get("status") != "answered":
+        return None
+    self_assessment = attempt.get("self_assessment")
+    level_before = int(attempt.get("level_before") or 0)
+    level_after = int(attempt.get("level_after") or 0)
+    # El calendario solo sube un nivel al acertar sin ayuda; el resto de
+    # cierres deja el nivel en 0. Así una autoevaluación posterior no reescribe
+    # el resultado ya guardado.
+    ok = bool(level_after == level_before + 1 and level_after > 0)
+    return {
+        "ok": ok,
+        "kind": (evidence_row or {}).get("kind"),
+        "origin": (evidence_row or {}).get("origin"),
+        "outcome": attempt.get("outcome"),
+        "max_clue": attempt.get("max_clue", 0),
+        "literal": bool(attempt.get("literal")),
+        "communication": bool(attempt.get("communication")),
+        "matched_text": (evidence_row or {}).get("matched_text"),
+        "first_answer": attempt.get("first_answer", ""),
+        "answer": attempt.get("final_answer", ""),
+        "level_before": attempt.get("level_before"),
+        "level_after": attempt.get("level_after"),
+        "due_before": attempt.get("due_before"),
+        "due_after": attempt.get("due_after"),
+        "interval_days": attempt.get("interval_days"),
+        "self_assessment": self_assessment,
+        "evidence_id": attempt.get("evidence_id"),
+    }
+
+
+def _recall_document(store_obj, card, attempt, *, result=None, evidence_row=None,
+                     include_solution=False):
+    doc = recall.presentation(card, attempt, include_solution=include_solution)
+    if not isinstance(attempt, dict):
+        return doc
+    first = attempt.get("first_answer") or ""
+    if attempt.get("status") == "answered":
+        ev_row = evidence_row
+        if ev_row is None and attempt.get("evidence_id"):
+            ev_row = store_obj.get_evidence(attempt["evidence_id"])
+        doc["result"] = result or _recall_attempt_result(attempt, ev_row)
+        doc["evaluation"] = {
+            "literal": bool(attempt.get("literal")),
+            "communication": bool(attempt.get("communication")),
+            "alternative": bool((ev_row or {}).get("matched_text")),
+            "matched_text": (ev_row or {}).get("matched_text"),
+        }
+        if ev_row is not None:
+            doc["evidence"] = ev_row
+        doc["needs_retrieval"] = False
+    else:
+        if first:
+            evaluation = recall.evaluate_answer(
+                card, first, attempt.get("max_clue", 0), first
+            )
+            doc["evaluation"] = evaluation
+        else:
+            doc["evaluation"] = None
+        doc["needs_retrieval"] = bool(
+            attempt.get("status") == "open" and first and not attempt.get("literal")
+        )
+    return doc
+
+
+def _recall_payload(doc, **extra):
+    payload = {"ok": True, "recall": doc}
+    payload.update(doc)
+    payload.update(extra)
+    return payload
+
+
+def _recall_self_assessment(body):
+    """Construye la autoevaluación desde ``self_assessment`` o campos sueltos."""
+    if not isinstance(body, dict):
+        return None
+    value = body.get("self_assessment")
+    if value is None:
+        loose = {}
+        aliases = {
+            "communication": ("communication", "communication_effective",
+                              "effective_communication"),
+            "retrieval": ("retrieval", "literal_retrieval", "remembered", "recognized"),
+        }
+        for target, keys in aliases.items():
+            for key in keys:
+                if key in body and isinstance(body[key], bool):
+                    loose[target] = body[key]
+                    break
+        value = loose or None
+    if value is None:
+        return None
+    try:
+        return recall.normalize_self_assessment(value)
+    except ValueError as exc:
+        raise InvalidRecall(str(exc)) from exc
+
+
+def _recall_load(store_obj, body=None, *, require=True):
+    body = body if isinstance(body, dict) else {}
+    attempt_id = body.get("attempt_id", body.get("attempt"))
+    if attempt_id is not None and attempt_id != "":
+        attempt_id = _identifier(str(attempt_id), "attempt_id", exc=InvalidRecall)
+        attempt = store_obj.get_recall_attempt(attempt_id)
+        if attempt is None:
+            if require:
+                raise RecallNotFound("No existe el intento %s." % attempt_id)
+            return None, None
+    else:
+        card_id = body.get("card_id", body.get("card"))
+        if card_id is not None and card_id != "":
+            card_id = _identifier(str(card_id), "card_id", exc=InvalidRecall)
+            attempts = store_obj.list_recall_attempts(card_id=card_id, status="open")
+            attempt = attempts[0] if attempts else None
+        else:
+            attempt = None
+        if attempt is None:
+            if require:
+                raise RecallNotFound("No hay un intento abierto para esta tarjeta.")
+            return None, None
+    card = store_obj.get_card(attempt["card_id"])
+    if card is None:
+        raise NotFound("no existe card %s" % attempt["card_id"])
+    body_card = body.get("card_id", body.get("card"))
+    if body_card is not None and body_card != "" and body_card != card["id"]:
+        raise InvalidRecall("El intento no pertenece a la tarjeta indicada.")
+    return attempt, card
+
+
+def _recall_create_attempt(store_obj, card, now, attempt_id=None):
+    data = {
+        "card_id": card["id"],
+        "status": "open",
+        "max_clue": 0,
+        "created_at": now,
+        "updated_at": now,
+    }
+    if attempt_id is not None:
+        data["id"] = attempt_id
+    saved = store_obj.save_recall_attempt(data)
+    return store_obj.get_recall_attempt(saved["id"])
+
+
+def recall_payload(store_obj, card_id=None, attempt_id=None, now=None) -> dict:
+    """Presenta la tarjeta sin la expresión objetivo y retoma el intento abierto."""
+    card_id = _identifier(str(card_id), "card_id", exc=InvalidQuery) if card_id is not None else None
+    if not card_id:
+        raise InvalidQuery("card_id es obligatorio.")
+    card = store_obj.get_card(card_id)
+    if card is None:
+        raise NotFound("no existe card %s" % card_id)
+    attempt = None
+    if attempt_id is not None and attempt_id != "":
+        attempt_id = _identifier(str(attempt_id), "attempt_id", exc=InvalidQuery)
+        attempt = store_obj.get_recall_attempt(attempt_id)
+        if attempt is None:
+            raise RecallNotFound("No existe el intento %s." % attempt_id)
+        if attempt["card_id"] != card_id:
+            raise InvalidRecall("El intento no pertenece a la tarjeta indicada.")
+    else:
+        attempts = store_obj.list_recall_attempts(card_id=card_id)
+        open_attempt = next((row for row in attempts if row["status"] == "open"), None)
+        if open_attempt is not None:
+            attempt = open_attempt
+        elif attempts and attempts[0]["status"] == "answered":
+            attempt = attempts[0]
+        else:
+            attempt = _recall_create_attempt(store_obj, card, _recall_clock(now))
+    doc = _recall_document(store_obj, card, attempt)
+    return _recall_payload(doc)
+
+
+def handle_recall(store_obj, body: dict) -> dict:
+    """Acciones ``start|hint|answer|finish|assess|abandon`` de una tarjeta."""
+    if not isinstance(body, dict):
+        raise InvalidRecall("El cuerpo debe ser un objeto JSON.")
+    action = body.get("action") or "start"
+    if not isinstance(action, str):
+        raise InvalidRecall("La acción no es válida.")
+    action = action.strip().casefold()
+    if action in ("open",):
+        action = "start"
+    if action not in ("start", "hint", "answer", "finish", "assess", "abandon"):
+        raise InvalidRecall("Acción de recuperación desconocida.")
+    now = _recall_clock(body.get("now"))
+
+    if action == "start":
+        card_id = body.get("card_id", body.get("card"))
+        card_id = _identifier(str(card_id), "card_id", exc=InvalidRecall) if card_id is not None else None
+        if not card_id:
+            attempt, card = _recall_load(store_obj, body)
+            doc = _recall_document(store_obj, card, attempt)
+            return _recall_payload(doc)
+        card = store_obj.get_card(card_id)
+        if card is None:
+            raise NotFound("no existe card %s" % card_id)
+        requested_id = body.get("attempt_id", body.get("attempt"))
+        if requested_id is not None and requested_id != "":
+            requested_id = _identifier(str(requested_id), "attempt_id", exc=InvalidRecall)
+            existing = store_obj.get_recall_attempt(requested_id)
+            if existing is not None:
+                if existing["card_id"] != card_id:
+                    raise InvalidRecall("El intento no pertenece a la tarjeta indicada.")
+                doc = _recall_document(store_obj, card, existing)
+                return _recall_payload(doc)
+            attempt = _recall_create_attempt(store_obj, card, now, requested_id)
+            doc = _recall_document(store_obj, card, attempt)
+            return _recall_payload(doc)
+        force_new = body.get("new") is True or body.get("force_new") is True
+        open_attempts = store_obj.list_recall_attempts(card_id=card_id, status="open")
+        if open_attempts and not force_new:
+            attempt = open_attempts[0]
+            doc = _recall_document(store_obj, card, attempt)
+            return _recall_payload(doc)
+        if force_new:
+            for old in open_attempts:
+                store_obj.save_recall_attempt(
+                    {"id": old["id"], "status": "abandoned", "updated_at": now},
+                    expected_version=old["version"],
+                )
+        attempt = _recall_create_attempt(store_obj, card, now)
+        doc = _recall_document(store_obj, card, attempt)
+        return _recall_payload(doc)
+
+    if action in ("answer", "finish"):
+        if action == "finish":
+            attempt, card = _recall_load(store_obj, body)
+            if not body.get("answer") and not body.get("text"):
+                answer = attempt.get("first_answer") or attempt.get("final_answer")
+                if not answer:
+                    if attempt["status"] == "open":
+                        saved = store_obj.save_recall_attempt(
+                            {"id": attempt["id"], "status": "abandoned", "updated_at": now},
+                            expected_version=attempt["version"],
+                        )
+                        attempt = store_obj.get_recall_attempt(saved["id"])
+                    doc = _recall_document(store_obj, card, attempt)
+                    doc["abandoned"] = attempt.get("status") == "abandoned"
+                    return _recall_payload(doc)
+                body = dict(body)
+                body["answer"] = answer
+            action = "answer"
+        attempt, card = _recall_load(store_obj, body)
+        if attempt["status"] == "answered":
+            doc = _recall_document(store_obj, card, attempt)
+            return _recall_payload(doc, duplicate=True)
+        if attempt["status"] == "abandoned":
+            raise InvalidRecall("El intento ya se abandonó; abre uno nuevo.")
+        answer = body.get("answer", body.get("text", body.get("response")))
+        if not isinstance(answer, str):
+            raise InvalidRecall("Escribe o graba una respuesta.")
+        answer = _recall_text(answer, "answer", limit=MAX_TEXT, required=True)
+        max_clue = recall.normalize_level(card, attempt.get("max_clue", 0))
+        evaluation = recall.evaluate_answer(
+            card, answer, max_clue, attempt.get("first_answer")
+        )
+        incoming_self = _recall_self_assessment(body)
+        finish_requested = (
+            action == "finish"
+            or body.get("finish") is True
+            or body.get("final") is True
+        )
+        finalize = bool(
+            evaluation["literal"]
+            or max_clue >= recall.HINT_SOLUTION
+            or finish_requested
+            or incoming_self is not None
+        )
+        first_answer = (attempt.get("first_answer") or answer).strip()
+        if not finalize:
+            merged_self = recall.merge_self_assessment(
+                attempt.get("self_assessment"), incoming_self
+            )
+            saved = store_obj.save_recall_attempt(
+                {
+                    "id": attempt["id"],
+                    "status": "open",
+                    "first_answer": first_answer,
+                    "final_answer": answer,
+                    "max_clue": max_clue,
+                    "communication": bool(
+                        attempt.get("communication") or evaluation["communication"]
+                    ),
+                    "literal": False,
+                    "solution_shown": max_clue >= recall.HINT_SOLUTION,
+                    "self_assessment": merged_self,
+                    "updated_at": now,
+                },
+                expected_version=attempt["version"],
+            )
+            attempt = store_obj.get_recall_attempt(saved["id"])
+            doc = _recall_document(store_obj, card, attempt)
+            doc["needs_retrieval"] = True
+            doc["evaluation"] = evaluation
+            return _recall_payload(doc)
+
+        merged_self = recall.merge_self_assessment(
+            attempt.get("self_assessment"), incoming_self
+        )
+        plan = recall.plan_outcome(
+            card,
+            attempt_id=attempt["id"],
+            first_answer=first_answer,
+            answer=answer,
+            max_clue=max_clue,
+            now=now,
+            self_assessment=merged_self,
+        )
+        attempt_data = {
+            "id": attempt["id"],
+            "status": "answered",
+            "first_answer": plan["first_answer"],
+            "final_answer": plan["answer"],
+            "max_clue": plan["max_clue"],
+            "communication": bool(plan["communication"]),
+            "literal": bool(plan["literal"]),
+            "solution_shown": plan["max_clue"] >= recall.HINT_SOLUTION,
+            "self_assessment": plan["self_assessment"],
+            "outcome": plan["outcome"],
+            "evidence_id": plan["evidence"]["id"],
+            "due_before": plan["due_before"],
+            "due_after": plan["due_after"],
+            "level_before": plan["level_before"],
+            "level_after": plan["level_after"],
+            "interval_days": plan["interval_days"],
+            "created_at": attempt.get("created_at") or now,
+            "updated_at": now,
+            "answered_at": now,
+        }
+        card_data = {
+            "id": card["id"],
+            "level": plan["level_after"],
+            "due": plan["due_after"],
+            "updated_at": now,
+        }
+        finalized = store_obj.finalize_recall(
+            attempt["id"],
+            attempt_data,
+            card_data,
+            plan["evidence"],
+            card_expected_version=card.get("version"),
+        )
+        duplicate = finalized["status"] == "exists"
+        updated_attempt = finalized["attempt"]
+        evidence_row = finalized.get("evidence")
+        result = _recall_attempt_result(updated_attempt, evidence_row)
+        if result is not None and not duplicate:
+            result.update({
+                "ok": plan["ok"],
+                "kind": plan["kind"],
+                "origin": plan["origin"],
+                "outcome": plan["outcome"],
+                "literal": plan["literal"],
+                "communication": plan["communication"],
+                "matched_text": plan["matched_text"],
+                "level_before": plan["level_before"],
+                "level_after": plan["level_after"],
+                "due_before": plan["due_before"],
+                "due_after": plan["due_after"],
+                "interval_days": plan["interval_days"],
+                "self_assessment": plan["self_assessment"],
+            })
+        doc = _recall_document(
+            store_obj, card, updated_attempt, result=result, evidence_row=evidence_row
+        )
+        if not duplicate:
+            doc["evaluation"] = plan["evaluation"]
+        doc["card"] = _recall_card_bundle(store_obj, card["id"])
+        doc["evidence"] = evidence_row
+        doc["duplicate"] = duplicate
+        return _recall_payload(doc, duplicate=duplicate)
+
+    if action == "abandon":
+        attempt, card = _recall_load(store_obj, body)
+        if attempt["status"] == "open":
+            saved = store_obj.save_recall_attempt(
+                {"id": attempt["id"], "status": "abandoned", "updated_at": now},
+                expected_version=attempt["version"],
+            )
+            attempt = store_obj.get_recall_attempt(saved["id"])
+        doc = _recall_document(store_obj, card, attempt)
+        doc["abandoned"] = attempt.get("status") == "abandoned"
+        return _recall_payload(doc)
+
+    if action == "hint":
+        attempt, card = _recall_load(store_obj, body)
+        if attempt["status"] == "answered":
+            doc = _recall_document(store_obj, card, attempt)
+            return _recall_payload(doc, duplicate=True)
+        if attempt["status"] == "abandoned":
+            raise InvalidRecall("El intento ya se abandonó; abre uno nuevo.")
+        requested = body.get("level")
+        if requested is None or requested == "":
+            target = recall.next_hint_level(card, attempt.get("max_clue", 0))
+        else:
+            if isinstance(requested, bool):
+                raise InvalidRecall("La pista debe ser un nivel entre 1 y 3.")
+            try:
+                requested_int = int(requested)
+            except (TypeError, ValueError) as exc:
+                raise InvalidRecall("La pista debe ser un nivel entre 1 y 3.") from exc
+            if requested_int < 1 or requested_int > recall.MAX_CLUE:
+                raise InvalidRecall("La pista debe ser un nivel entre 1 y 3.")
+            target = recall.normalize_level(card, requested_int)
+        level = max(int(attempt.get("max_clue") or 0), int(target or 0))
+        if level > int(attempt.get("max_clue") or 0):
+            saved = store_obj.save_recall_attempt(
+                {
+                    "id": attempt["id"],
+                    "max_clue": level,
+                    "solution_shown": level >= recall.HINT_SOLUTION,
+                    "updated_at": now,
+                },
+                expected_version=attempt["version"],
+            )
+            attempt = store_obj.get_recall_attempt(saved["id"])
+        doc = _recall_document(store_obj, card, attempt)
+        if attempt.get("max_clue", 0) > 0:
+            doc["hint"] = recall.reveal_hint(card, attempt["max_clue"])
+        else:
+            doc["hint"] = None
+        return _recall_payload(doc)
+
+    # action == "assess"
+    attempt, card = _recall_load(store_obj, body)
+    incoming = _recall_self_assessment(body)
+    if incoming is None:
+        raise InvalidRecall("Falta la autoevaluación.")
+    merged = recall.merge_self_assessment(attempt.get("self_assessment"), incoming)
+    saved = store_obj.save_recall_attempt(
+        {"id": attempt["id"], "self_assessment": merged, "updated_at": now},
+        expected_version=attempt["version"],
+    )
+    attempt = store_obj.get_recall_attempt(saved["id"])
+    doc = _recall_document(store_obj, card, attempt)
+    return _recall_payload(doc)
 
 
 # --- exportación ------------------------------------------------------------
