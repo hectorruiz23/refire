@@ -14,7 +14,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import config
+from . import config, evidence
 
 SCHEMA_VERSION = 1
 
@@ -182,6 +182,20 @@ def _optional_timestamp(value):
     return _timestamp(value)
 
 
+def _optional_turn(value):
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise InvalidRecord("El turno debe ser un entero no negativo o nulo.")
+    try:
+        number = int(value)
+    except (TypeError, ValueError) as exc:
+        raise InvalidRecord("El turno debe ser un entero no negativo o nulo.") from exc
+    if number < 0:
+        raise InvalidRecord("El turno debe ser un entero no negativo o nulo.")
+    return number
+
+
 def _non_negative_int(value, field: str, default: int = 0) -> int:
     if value is None:
         return default
@@ -208,6 +222,84 @@ def _text(value, field: str, default: str = "") -> str:
     if not isinstance(value, str):
         raise InvalidRecord("El campo %s debe ser texto." % field)
     return value
+
+
+def _encode_clues(value) -> str:
+    if value is None:
+        return "{}"
+    if isinstance(value, (list, tuple)):
+        value = {str(index): item for index, item in enumerate(value)}
+    if not isinstance(value, dict):
+        raise InvalidRecord("Las pistas de la sesión deben ser un objeto o una lista.")
+    clean = {}
+    for raw_key, raw_value in value.items():
+        try:
+            index = int(str(raw_key).strip())
+        except (TypeError, ValueError) as exc:
+            raise InvalidRecord("Los índices de pista deben ser enteros.") from exc
+        level = evidence.normalize_clue(raw_value)
+        if level is None:
+            raise InvalidRecord("La pista debe ser un nivel entero no negativo.")
+        if index >= 0:
+            clean[str(index)] = max(level, clean.get(str(index), 0))
+    return json.dumps(clean, ensure_ascii=False, sort_keys=True)
+
+
+def _decode_clues(raw) -> dict:
+    if not raw:
+        return {}
+    try:
+        value = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(value, dict):
+        return {}
+    clean = {}
+    for key, item in value.items():
+        try:
+            index = int(str(key).strip())
+        except (TypeError, ValueError):
+            continue
+        level = evidence.normalize_clue(item)
+        if index >= 0 and level is not None:
+            clean[str(index)] = level
+    return clean
+
+
+def _encode_alternatives(value) -> str:
+    if value is None:
+        return "[]"
+    if isinstance(value, str):
+        value = [part.strip() for part in value.split(",")]
+    if not isinstance(value, (list, tuple)):
+        raise InvalidRecord("Las alternativas deben ser una lista de textos.")
+    clean = []
+    for item in value:
+        if not isinstance(item, str):
+            raise InvalidRecord("Cada alternativa debe ser texto.")
+        stripped = item.strip()
+        if stripped and stripped not in clean:
+            clean.append(stripped)
+    return json.dumps(clean, ensure_ascii=False)
+
+
+def _decode_alternatives(raw) -> list[str]:
+    if not raw:
+        return []
+    if isinstance(raw, list):
+        value = raw
+    else:
+        try:
+            value = json.loads(raw)
+        except (TypeError, json.JSONDecodeError):
+            return []
+    if not isinstance(value, list):
+        return []
+    clean = []
+    for item in value:
+        if isinstance(item, str) and item.strip() and item.strip() not in clean:
+            clean.append(item.strip())
+    return clean
 
 
 class StudioStore:
@@ -300,6 +392,54 @@ class StudioStore:
                 "job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE, "
                 "fingerprint TEXT, result_json TEXT)"
             )
+            # RF-24: evidencias trazables de recuperación de expresiones y
+            # metadatos opcionales en sesiones/tarjetas sin cambiar SCHEMA_VERSION.
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS evidence ("
+                "id TEXT PRIMARY KEY, "
+                "card_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE, "
+                "phrase TEXT NOT NULL DEFAULT '', "
+                "kind TEXT NOT NULL CHECK (kind IN ('recognition', 'assisted', 'recall', 'spontaneous')), "
+                "occurred_at INTEGER NOT NULL, "
+                "session_id TEXT, "
+                "turn INTEGER CHECK (turn IS NULL OR turn >= 0), "
+                "task_type TEXT NOT NULL DEFAULT '', "
+                "max_clue INTEGER NOT NULL DEFAULT 0 CHECK (max_clue >= 0), "
+                "origin TEXT NOT NULL DEFAULT '', "
+                "status TEXT NOT NULL DEFAULT 'confirmed' "
+                "CHECK (status IN ('confirmed', 'pending', 'dismissed')), "
+                "quote TEXT NOT NULL DEFAULT '', "
+                "note TEXT NOT NULL DEFAULT '', "
+                "outcome TEXT, "
+                "matched_text TEXT, "
+                "used_expression INTEGER NOT NULL DEFAULT 1 "
+                "CHECK (used_expression IN (0, 1)), "
+                "created_at INTEGER NOT NULL, "
+                "updated_at INTEGER NOT NULL, "
+                "version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1)"
+                ")"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_evidence_card "
+                "ON evidence(card_id, occurred_at, id)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_evidence_session ON evidence(session_id)"
+            )
+            session_columns = {
+                row["name"] for row in conn.execute("PRAGMA table_info(sessions)")
+            }
+            if "clues" not in session_columns:
+                conn.execute(
+                    "ALTER TABLE sessions ADD COLUMN clues TEXT NOT NULL DEFAULT '{}'"
+                )
+            card_columns = {
+                row["name"] for row in conn.execute("PRAGMA table_info(cards)")
+            }
+            if "alternatives" not in card_columns:
+                conn.execute(
+                    "ALTER TABLE cards ADD COLUMN alternatives TEXT NOT NULL DEFAULT '[]'"
+                )
 
     def schema_versions(self) -> list[int]:
         """Versiones de esquema aplicadas, en orden."""
@@ -330,6 +470,10 @@ class StudioStore:
     def _session_out(self, conn, row):
         item = dict(row)
         item["tutor"] = bool(item["tutor"])
+        raw_clues = item.pop("clues", None)
+        clues = _decode_clues(raw_clues)
+        if clues:
+            item["clues"] = clues
         item["turns"] = self._turns(conn, item["id"])
         return item
 
@@ -359,15 +503,16 @@ class StudioStore:
                 "draft": _text(data.get("draft"), "draft"),
                 "aids": _non_negative_int(data.get("aids"), "aids"),
                 "status": _text(data.get("status"), "status", "open"),
+                "clues": _encode_clues(data.get("clues", {})),
                 "created_at": created_at,
                 "updated_at": updated_at,
                 "version": 1,
             }
             conn.execute(
                 "INSERT INTO sessions (id, title, kind, goal, role, tutor, target, hint, "
-                "draft, aids, status, created_at, updated_at, version) "
+                "draft, aids, status, clues, created_at, updated_at, version) "
                 "VALUES (:id, :title, :kind, :goal, :role, :tutor, :target, :hint, "
-                ":draft, :aids, :status, :created_at, :updated_at, :version)",
+                ":draft, :aids, :status, :clues, :created_at, :updated_at, :version)",
                 values,
             )
             status = "created"
@@ -391,6 +536,8 @@ class StudioStore:
                     data.get("aids", existing["aids"]), "aids", existing["aids"]
                 ),
                 "status": _text(data.get("status", existing["status"]), "status"),
+                "clues": (_encode_clues(data["clues"]) if "clues" in data
+                          else existing["clues"]),
                 "created_at": existing["created_at"],
                 "updated_at": updated_at,
                 "version": current + 1,
@@ -398,7 +545,7 @@ class StudioStore:
             conn.execute(
                 "UPDATE sessions SET title=:title, kind=:kind, goal=:goal, role=:role, "
                 "tutor=:tutor, target=:target, hint=:hint, draft=:draft, aids=:aids, "
-                "status=:status, updated_at=:updated_at, version=:version "
+                "status=:status, clues=:clues, updated_at=:updated_at, version=:version "
                 "WHERE id=:id AND version=:current",
                 {**values, "current": current},
             )
@@ -547,6 +694,15 @@ class StudioStore:
     def _card_row(conn, card_id):
         return conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()
 
+    @staticmethod
+    def _card_out(row):
+        item = dict(row)
+        raw = item.pop("alternatives", None)
+        alternatives = _decode_alternatives(raw)
+        if alternatives:
+            item["alternatives"] = alternatives
+        return item
+
     def _save_card(self, conn, data: dict, expected_version=None) -> dict:
         if not isinstance(data, dict):
             raise InvalidRecord("La tarjeta debe ser un objeto.")
@@ -569,14 +725,15 @@ class StudioStore:
                 "level": _non_negative_int(data.get("level"), "level"),
                 "uses": _non_negative_int(data.get("uses"), "uses"),
                 "due": _timestamp(data.get("due")),
+                "alternatives": _encode_alternatives(data.get("alternatives")),
                 "created_at": created_at,
                 "updated_at": _timestamp(data.get("updated_at"), created_at),
                 "version": 1,
             }
             conn.execute(
-                "INSERT INTO cards (id, phrase, cue, level, uses, due, created_at, "
-                "updated_at, version) VALUES (:id, :phrase, :cue, :level, :uses, :due, "
-                ":created_at, :updated_at, :version)",
+                "INSERT INTO cards (id, phrase, cue, level, uses, due, alternatives, "
+                "created_at, updated_at, version) VALUES (:id, :phrase, :cue, :level, "
+                ":uses, :due, :alternatives, :created_at, :updated_at, :version)",
                 values,
             )
             return {"id": card_id, "status": "created", "version": 1}
@@ -597,13 +754,15 @@ class StudioStore:
                 data.get("uses", existing["uses"]), "uses", existing["uses"]
             ),
             "due": _timestamp(data.get("due", existing["due"])),
+            "alternatives": (_encode_alternatives(data["alternatives"])
+                             if "alternatives" in data else existing["alternatives"]),
             "updated_at": _timestamp(data.get("updated_at")),
             "version": current + 1,
         }
         conn.execute(
             "UPDATE cards SET phrase=:phrase, cue=:cue, level=:level, uses=:uses, "
-            "due=:due, updated_at=:updated_at, version=:version "
-            "WHERE id=:id AND version=:current",
+            "due=:due, alternatives=:alternatives, updated_at=:updated_at, "
+            "version=:version WHERE id=:id AND version=:current",
             {**values, "current": current},
         )
         return {"id": card_id, "status": "updated", "version": current + 1}
@@ -637,13 +796,13 @@ class StudioStore:
                     if " ".join(row["phrase"].split()).casefold() == key:
                         return {
                             "id": row["id"], "status": "exists",
-                            "version": row["version"], "card": dict(row),
+                            "version": row["version"], "card": self._card_out(row),
                         }
                 saved = self._save_card(conn, data)
                 row = self._card_row(conn, saved["id"])
                 return {
                     "id": saved["id"], "status": saved["status"],
-                    "version": saved["version"], "card": dict(row),
+                    "version": saved["version"], "card": self._card_out(row),
                 }
         except sqlite3.IntegrityError as exc:
             raise InvalidRecord(str(exc)) from exc
@@ -651,14 +810,14 @@ class StudioStore:
     def get_card(self, card_id: str):
         with self._read() as conn:
             row = self._card_row(conn, card_id)
-            return dict(row) if row is not None else None
+            return self._card_out(row) if row is not None else None
 
     def list_cards(self) -> list[dict]:
         with self._read() as conn:
             rows = conn.execute(
                 "SELECT * FROM cards ORDER BY due ASC, created_at ASC, id ASC"
             ).fetchall()
-            return [dict(row) for row in rows]
+            return [self._card_out(row) for row in rows]
 
     def delete_card(self, card_id: str) -> bool:
         with self._write() as conn:
@@ -1024,9 +1183,185 @@ class StudioStore:
             cursor = conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
             return cursor.rowcount > 0
 
+    # --- evidencias de recuperación (RF-24) -------------------------------
+
+    @staticmethod
+    def _evidence_row(conn, evidence_id):
+        return conn.execute(
+            "SELECT * FROM evidence WHERE id = ?", (evidence_id,)
+        ).fetchone()
+
+    @staticmethod
+    def _evidence_out(row) -> dict:
+        item = dict(row)
+        item["used_expression"] = bool(item.get("used_expression", 1))
+        return item
+
+    def _save_evidence(self, conn, data: dict, expected_version=None,
+                       dedupe=False) -> dict:
+        if not isinstance(data, dict):
+            raise InvalidRecord("La evidencia debe ser un objeto.")
+        evidence_id = data.get("id")
+        if evidence_id is None:
+            evidence_id = uuid.uuid4().hex
+        evidence_id = _identifier(evidence_id, "id")
+        existing = self._evidence_row(conn, evidence_id)
+        if existing is not None and dedupe:
+            return {
+                "id": evidence_id, "status": "exists",
+                "version": existing["version"],
+            }
+        card_id = data.get("card_id")
+        if existing is None:
+            if expected_version is not None and int(expected_version) != 0:
+                raise VersionConflict("evidence", evidence_id, expected_version, None)
+            card_id = _identifier(card_id, "card_id")
+            card_row = self._card_row(conn, card_id)
+            if card_row is None:
+                raise InvalidRecord("La evidencia necesita una tarjeta existente.")
+            kind = data.get("kind")
+            if kind not in evidence.KINDS:
+                raise InvalidRecord("El tipo de evidencia no es válido.")
+            status = data.get("status", "confirmed")
+            if status not in evidence.STATUSES:
+                raise InvalidRecord("El estado de la evidencia no es válido.")
+            occurred_at = _timestamp(
+                data.get("occurred_at", data.get("date")), now_ms()
+            )
+            created_at = _timestamp(data.get("created_at"), occurred_at)
+            values = {
+                "id": evidence_id,
+                "card_id": card_id,
+                "phrase": _text(data.get("phrase", card_row["phrase"]), "phrase"),
+                "kind": kind,
+                "occurred_at": occurred_at,
+                "session_id": _optional_text(data.get("session_id"), "session_id"),
+                "turn": _optional_turn(data.get("turn")),
+                "task_type": _text(data.get("task_type"), "task_type"),
+                "max_clue": _non_negative_int(data.get("max_clue"), "max_clue"),
+                "origin": _text(data.get("origin"), "origin", "manual"),
+                "status": status,
+                "quote": _text(data.get("quote"), "quote"),
+                "note": _text(data.get("note"), "note"),
+                "outcome": _optional_text(data.get("outcome"), "outcome"),
+                "matched_text": _optional_text(data.get("matched_text"), "matched_text"),
+                "used_expression": 1 if data.get("used_expression", True) else 0,
+                "created_at": created_at,
+                "updated_at": _timestamp(data.get("updated_at"), created_at),
+                "version": 1,
+            }
+            conn.execute(
+                "INSERT INTO evidence (id, card_id, phrase, kind, occurred_at, "
+                "session_id, turn, task_type, max_clue, origin, status, quote, note, "
+                "outcome, matched_text, used_expression, created_at, updated_at, "
+                "version) VALUES (:id, :card_id, :phrase, :kind, :occurred_at, "
+                ":session_id, :turn, :task_type, :max_clue, :origin, :status, :quote, "
+                ":note, :outcome, :matched_text, :used_expression, :created_at, "
+                ":updated_at, :version)",
+                values,
+            )
+            return {"id": evidence_id, "status": "created", "version": 1}
+        current = existing["version"]
+        if expected_version is not None and int(expected_version) != current:
+            raise VersionConflict("evidence", evidence_id, expected_version, current)
+        kind = data.get("kind", existing["kind"])
+        if kind not in evidence.KINDS:
+            raise InvalidRecord("El tipo de evidencia no es válido.")
+        status = data.get("status", existing["status"])
+        if status not in evidence.STATUSES:
+            raise InvalidRecord("El estado de la evidencia no es válido.")
+        values = {
+            "id": evidence_id,
+            "card_id": existing["card_id"],
+            "phrase": _text(data.get("phrase", existing["phrase"]), "phrase"),
+            "kind": kind,
+            "occurred_at": _timestamp(
+                data.get("occurred_at", data.get("date", existing["occurred_at"]))
+            ),
+            "session_id": _optional_text(
+                data["session_id"] if "session_id" in data else existing["session_id"],
+                "session_id",
+            ),
+            "turn": (_optional_turn(data["turn"]) if "turn" in data
+                     else existing["turn"]),
+            "task_type": _text(data.get("task_type", existing["task_type"]), "task_type"),
+            "max_clue": _non_negative_int(
+                data.get("max_clue", existing["max_clue"]), "max_clue",
+                existing["max_clue"],
+            ),
+            "origin": _text(data.get("origin", existing["origin"]), "origin"),
+            "status": status,
+            "quote": _text(data.get("quote", existing["quote"]), "quote"),
+            "note": _text(data.get("note", existing["note"]), "note"),
+            "outcome": _optional_text(
+                data["outcome"] if "outcome" in data else existing["outcome"],
+                "outcome",
+            ),
+            "matched_text": _optional_text(
+                data["matched_text"] if "matched_text" in data
+                else existing["matched_text"], "matched_text",
+            ),
+            "used_expression": (1 if data.get("used_expression") else 0)
+            if "used_expression" in data else existing["used_expression"],
+            "updated_at": _timestamp(data.get("updated_at")),
+            "version": current + 1,
+        }
+        conn.execute(
+            "UPDATE evidence SET phrase=:phrase, kind=:kind, occurred_at=:occurred_at, "
+            "session_id=:session_id, turn=:turn, task_type=:task_type, "
+            "max_clue=:max_clue, origin=:origin, status=:status, quote=:quote, "
+            "note=:note, outcome=:outcome, matched_text=:matched_text, "
+            "used_expression=:used_expression, updated_at=:updated_at, "
+            "version=:version WHERE id=:id AND version=:current",
+            {**values, "current": current},
+        )
+        return {"id": evidence_id, "status": "updated", "version": current + 1}
+
+    def save_evidence(self, data: dict, expected_version=None,
+                      dedupe=False) -> dict:
+        try:
+            with self._write() as conn:
+                return self._save_evidence(
+                    conn, data, expected_version, dedupe=dedupe
+                )
+        except sqlite3.IntegrityError as exc:
+            raise InvalidRecord(str(exc)) from exc
+
+    def get_evidence(self, evidence_id: str):
+        with self._read() as conn:
+            row = self._evidence_row(conn, evidence_id)
+            return self._evidence_out(row) if row is not None else None
+
+    def list_evidence(self, card_id=None, session_id=None, status=None) -> list[dict]:
+        with self._read() as conn:
+            clauses = []
+            params = []
+            if card_id is not None:
+                clauses.append("card_id = ?")
+                params.append(card_id)
+            if session_id is not None:
+                clauses.append("session_id = ?")
+                params.append(session_id)
+            if status is not None:
+                clauses.append("status = ?")
+                params.append(status)
+            where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+            rows = conn.execute(
+                "SELECT * FROM evidence" + where
+                + " ORDER BY occurred_at ASC, created_at ASC, id ASC",
+                params,
+            ).fetchall()
+            return [self._evidence_out(row) for row in rows]
+
+    def delete_evidence(self, evidence_id: str) -> bool:
+        with self._write() as conn:
+            cursor = conn.execute("DELETE FROM evidence WHERE id = ?", (evidence_id,))
+            return cursor.rowcount > 0
+
     def clear_state(self) -> None:
         """Vacía todas las tablas del estudio en una sola transacción."""
         with self._write() as conn:
+            conn.execute("DELETE FROM evidence")
             conn.execute("DELETE FROM job_meta")
             conn.execute("DELETE FROM jobs")
             conn.execute("DELETE FROM reviews")
@@ -1054,7 +1389,7 @@ class StudioStore:
                 "ORDER BY updated_at DESC, created_at DESC, id DESC"
             ).fetchall()
             cards = [
-                dict(row)
+                self._card_out(row)
                 for row in conn.execute(
                     "SELECT * FROM cards ORDER BY due ASC, created_at ASC, id ASC"
                 )

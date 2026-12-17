@@ -7,7 +7,7 @@ const button = (label, action, id = '', primary = false) =>
 const tag = text => `<span class="tag">${esc(text)}</span>`;
 const storeKey = 'refire.studio.1';
 const markerKey = 'refire.studio.migration.1';
-let db = {notes:'', history:[], cards:[], audio:true, preview:false, current:null, pending:[]};
+let db = {notes:'', history:[], cards:[], audio:true, preview:false, current:null, pending:[], evidence:[]};
 let versions = {sessions:{}, reviews:{}, jobs:{}, cards:{}, preferences:0};
 let serverState = null;
 let connection;
@@ -23,8 +23,11 @@ const due = () => db.cards.filter(c => c.due <= Date.now()).sort((a,b) => a.due-
 const when = t => new Date(t).toLocaleDateString('es-ES',{day:'numeric',month:'short',year:'numeric'});
 let catalog = [], offset = 0, filter = '', busy = false, recorder, timer, player, playback = 0;
 let draftTimer = null;
+let editingEvidence = null;
+let turnTarget = null;
 const watched = new Set();
-const route = () => location.hash.slice(1) || 'home';
+const route = () => location.hash.slice(1).split('?')[0] || 'home';
+const hashParams = () => new URLSearchParams(location.hash.split('?')[1] || '');
 function notice(text = '') {
   $('status').hidden = !text;
   $('status').textContent = text;
@@ -134,14 +137,16 @@ function sessionTurnsState(s) {
     return {author:index % 2 ? 'user' : 'assistant', content, model, ms, created_at:created};
   });
 }
-function toSessionState(s, status = 'open') {
-  return {
+function toSessionState(s, status = 'open', extra = {}) {
+  const out = {
     id: s.session || s.id, title: s.title || '', kind: s.kind || '', goal: s.goal || '',
     role: s.role || '', tutor: !!s.tutor, target: s.target || '', hint: s.hint || '',
     draft: s.draft || '', aids: Number.isFinite(s.aids) ? s.aids : 0, status,
     created_at: s.createdAt || Date.now(), updated_at: s.updatedAt || Date.now(),
     turns: sessionTurnsState(s)
   };
+  if (s.clues && Object.keys(s.clues).length) out.clues = {...s.clues};
+  return {...out, ...extra};
 }
 function toJobState(job, overrides = {}) {
   const now = Date.now();
@@ -182,11 +187,13 @@ function toReviewState(job, status, extra = {}) {
   return review;
 }
 function toCardState(card) {
-  return {
+  const out = {
     id: card.id, phrase: card.phrase, cue: card.cue || '', level: card.level || 0,
     uses: card.uses || 0, due: card.due, created_at: card.createdAt || card.due || Date.now(),
     updated_at: Date.now()
   };
+  if (Array.isArray(card.alternatives) && card.alternatives.length) out.alternatives = [...card.alternatives];
+  return out;
 }
 function toPreferencesState() {
   return {notes: db.notes || '', audio: !!db.audio, preview: !!db.preview,
@@ -240,6 +247,7 @@ function applyServer(payload) {
     history: (state.history || []).map(reviewToLocal),
     pending: (state.pending || []).map(pendingToLocal),
     cards: (state.cards || []).map(cardToLocal),
+    evidence: Array.isArray(state.evidence) ? state.evidence : [],
     unread: false
   };
   ensureModel();
@@ -255,7 +263,8 @@ function sessionToLocal(session) {
     id: session.id, session: session.id, title: session.title || '', kind: session.kind || '',
     goal: session.goal || '', role: session.role || '', tutor: !!session.tutor,
     target: session.target || '', hint: session.hint || '', draft: session.draft || '',
-    aids: session.aids || 0, lines, metrics, turnMeta, createdAt: session.created_at,
+    aids: session.aids || 0, clues: session.clues && typeof session.clues === 'object' ? {...session.clues} : {},
+    lines, metrics, turnMeta, createdAt: session.created_at,
     updatedAt: session.updated_at, version: session.version
   };
 }
@@ -294,7 +303,10 @@ function cardToLocal(card) {
   return {
     id: card.id, phrase: card.phrase || '', cue: card.cue || '', level: card.level || 0,
     uses: card.uses || 0, due: card.due, createdAt: card.created_at,
-    updatedAt: card.updated_at, version: card.version
+    updatedAt: card.updated_at, version: card.version,
+    alternatives: Array.isArray(card.alternatives) ? [...card.alternatives] : [],
+    evidence: Array.isArray(card.evidence) ? card.evidence : [],
+    summary: card.summary || card.evidence_summary || null
   };
 }
 
@@ -884,22 +896,138 @@ function observationCard(r, c, i) {
 }
 function review(r) {
   const dialogue = Array.isArray(r.dialogue) ? r.dialogue : [];
+  const hasTarget = turnTarget && r.session === turnTarget.session;
+  const lines = dialogue.map((line,i)=>{
+    const selected = hasTarget && turnTarget.turn === i;
+    return '<p class="'+(selected?'turn-target':'')+'" data-session="'+esc(r.session)+'" data-turn="'+i+'"><b>'+(i%2?'Tú':'Interlocutor')+'</b> · <span lang="en">'+esc(line)+'</span></p>';
+  }).join('');
   return `<article class="card">${tag(when(r.time)+' · '+r.turns+' turnos · '+r.aids+' ayudas')}
     <h3>${esc(r.title)}</h3>${r.model?tag(modelLabel(r.model)):""}<p>${esc(r.strength)}</p>
     ${(r.items || []).map((c,i)=>observationCard(r,c,i)).join('')}
-    ${dialogue.length ? '<details><summary>Ver conversación ('+dialogue.length+' intervenciones)</summary><div class="dialogue review-dialogue">'+dialogue.map((line,i)=>'<p><b>'+(i%2?'Tú':'Interlocutor')+'</b> · <span lang="en">'+esc(line)+'</span></p>').join('')+'</div></details>' : ''}
+    ${dialogue.length ? '<details'+(hasTarget?' open':'')+'><summary>Ver conversación ('+dialogue.length+' intervenciones)</summary><div class="dialogue review-dialogue">'+lines+'</div></details>' : ''}
     <p><b>Próximo objetivo</b> · ${esc(r.focus)}</p><p>${esc(r.next)}</p>
     <div class="actions">${button('Segundo intento','retry',r.time,true)}${button('Nueva situación','transfer',r.time)}</div></article>`;
 }
+const evidenceKindLabels = {
+  recognition: 'Reconocimiento declarado', assisted: 'Uso asistido',
+  recall: 'Recuperación solicitada', spontaneous: 'Uso espontáneo observado'
+};
+const evidenceStatusLabels = {confirmed: 'Confirmada', pending: 'Por confirmar', dismissed: 'Descartada'};
+function evidenceKindLabel(kind) { return evidenceKindLabels[kind] || String(kind ?? ''); }
+function clueLabel(level) {
+  const n = Number(level) || 0;
+  return ['Sin pista', 'Pista breve', 'Pista de ayuda', 'Pista máxima'][Math.min(3, Math.max(0, n))] || ('Nivel ' + n);
+}
+function originLabel(origin) {
+  const labels = {
+    observed: 'Observado en tu turno', clue: 'Con pista', interlocutor: 'Repetición del interlocutor',
+    declared: 'Declarado al terminar', valid_alternative: 'Alternativa válida',
+    session_target: 'Práctica solicitada', manual: 'Añadida a mano'
+  };
+  return labels[origin] || String(origin || 'Sin origen');
+}
+function evidenceSummaryText(card) {
+  const s = card.summary || card.evidence_summary || {};
+  const n = s.counts || {};
+  const parts = [
+    (n.recognition || 0) + ' reconocimientos',
+    (n.assisted || 0) + ' usos asistidos',
+    (n.recall || 0) + ' recuperaciones solicitadas',
+    (n.spontaneous || 0) + ' usos espontáneos'
+  ];
+  if (s.pending) parts.push(s.pending + ' por confirmar');
+  return parts.join(' · ');
+}
+function toLocalInput(ms) {
+  const d = new Date(Number.isFinite(ms) ? ms : Date.now());
+  const pad = n => String(n).padStart(2, '0');
+  return d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate())+'T'+pad(d.getHours())+':'+pad(d.getMinutes());
+}
+function evidenceEditor(card, ev) {
+  const prefix = ev ? ev.id : 'new::' + card.id;
+  const current = ev || {kind:'recognition', occurred_at:Date.now(), task_type:card.kind || '', max_clue:0,
+    origin:'manual', note:''};
+  const kinds = Object.keys(evidenceKindLabels);
+  return `<div class="evidence-edit">
+    <label for="ev-kind-${esc(prefix)}">Tipo de evidencia</label>
+    <select id="ev-kind-${esc(prefix)}">${kinds.map(k=>
+      `<option value="${k}" ${current.kind===k?'selected':''}>${esc(evidenceKindLabel(k))}</option>`).join('')}</select>
+    <label for="ev-date-${esc(prefix)}">Fecha</label>
+    <input id="ev-date-${esc(prefix)}" type="datetime-local" value="${toLocalInput(current.occurred_at)}">
+    <label for="ev-task-${esc(prefix)}">Tipo de tarea</label>
+    <input id="ev-task-${esc(prefix)}" maxlength="200" value="${esc(current.task_type || '')}">
+    <label for="ev-clue-${esc(prefix)}">Pista máxima</label>
+    <select id="ev-clue-${esc(prefix)}">${[0,1,2,3].map(level=>
+      `<option value="${level}" ${Number(current.max_clue||0)===level?'selected':''}>${esc(clueLabel(level))}</option>`).join('')}</select>
+    <label for="ev-origin-${esc(prefix)}">Origen</label>
+    <input id="ev-origin-${esc(prefix)}" maxlength="120" value="${esc(current.origin || 'manual')}">
+    <label for="ev-note-${esc(prefix)}">Nota</label>
+    <textarea id="ev-note-${esc(prefix)}" maxlength="2000">${esc(current.note || '')}</textarea>
+    <div class="actions">${button('Guardar','evidence-save',prefix,true)}${button('Cancelar','evidence-cancel',prefix)}</div>
+  </div>`;
+}
+function evidenceRow(card, ev) {
+  const id = ev.id || '';
+  const occurred = ev.occurred_at ?? ev.date;
+  const turn = ev.turn ?? ev.turn_index;
+  const sid = ev.session_id ?? ev.session;
+  const hasTurn = turn !== null && turn !== undefined && Number.isInteger(Number(turn));
+  const link = sid ? (hasTurn
+    ? `<a class="turn-link" href="#progress?session=${encodeURIComponent(sid)}&turn=${Number(turn)}">Ver turno ${Number(turn)+1}</a>`
+    : `<a class="turn-link" href="#progress?session=${encodeURIComponent(sid)}">Ver sesión</a>`) : '';
+  const quote = ev.quote || ev.turn_content || '';
+  const status = ev.status === 'pending' ? '<span class="badge badge-pending">Por confirmar</span>'
+    : ev.status === 'dismissed' ? '<span class="badge badge-dismissed">Descartada</span>' : '';
+  const outcome = ev.outcome === 'achieved' ? 'Objetivo logrado con alternativa'
+    : ev.outcome === 'not_recognized' ? 'Necesita repasar'
+    : ev.outcome === 'recognized' ? 'Lo recordé' : '';
+  return `<li class="evidence-item" data-evidence="${esc(id)}">
+    <div class="evidence-head"><strong>${esc(evidenceKindLabel(ev.kind))}</strong>${status}</div>
+    <small>${esc(when(occurred))}${ev.task_type ? ' · Tarea: '+esc(ev.task_type) : ''} · ${esc(clueLabel(ev.max_clue))}
+      · ${esc(originLabel(ev.origin))}${link ? ' · '+link : ''}</small>
+    ${quote ? `<p class="context" lang="en">${esc(quote)}</p>` : ''}
+    ${outcome ? `<small>${esc(outcome)}</small>` : ''}
+    ${ev.matched_text ? `<small>Alternativa válida: ${esc(ev.matched_text)}</small>` : ''}
+    ${ev.note ? `<p class="evidence-note">${esc(ev.note)}</p>` : ''}
+    <div class="actions">
+      ${ev.status === 'pending' || ev.status === 'dismissed' ? button('Confirmar','evidence-confirm',id) : ''}
+      ${button('Editar','evidence-edit',id)}
+      ${button('Eliminar','evidence-delete',id)}
+    </div>
+    ${editingEvidence === id ? evidenceEditor(card, ev) : ''}
+  </li>`;
+}
+function evidenceTimeline(card) {
+  const records = Array.isArray(card.evidence) ? card.evidence : [];
+  if (!records.length) return '<p class="sub">Sin evidencias todavía. Los usos y el nivel heredados se conservan sin inventar ejemplos.</p>';
+  return `<ol class="evidence-timeline">${records.map(ev=>evidenceRow(card,ev)).join('')}</ol>`;
+}
 function library() {
   return `<h1>Mi inglés</h1><p>${due().length} repasos pendientes · Recupera cada expresión antes de mirar la respuesta.</p>
+    <p class="sub">Cada evidencia guarda fecha, sesión, turno, tipo de tarea, pista máxima y origen. El vencimiento y los datos heredados se muestran aparte.</p>
     <div class="card"><input id="phrase" maxlength="150" aria-label="Expresión" placeholder="Expresión en inglés">
-    <input id="cue" maxlength="500" aria-label="Pista" placeholder="Una situación o pista para recordarla">${button('Añadir','add')}</div>
-    ${db.cards.map((c,i)=>`<article class="card">${tag(c.due<=Date.now()?'Para hoy':'Repaso · '+when(c.due))}
-    <h3>${esc(c.phrase)}</h3><p>${esc(c.cue)}</p><small>${c.level} aciertos consecutivos sin pista · ${c.uses} usos detectados en otras escenas</small>
+    <input id="cue" maxlength="500" aria-label="Pista" placeholder="Una situación o pista para recordarla">
+    <input id="alternatives" maxlength="500" aria-label="Alternativas válidas" placeholder="Alternativas válidas separadas por coma (opcional)">
+    ${button('Añadir','add')}</div>
+    ${db.cards.map((c,i)=>`<article class="card" data-card="${esc(c.id)}">${tag(c.due<=Date.now()?'Para hoy':'Repaso · '+when(c.due))}
+    <h3>${esc(c.phrase)}</h3><p>${esc(c.cue)}</p>
+    ${Array.isArray(c.alternatives) && c.alternatives.length ? '<small>Alternativas válidas: '+c.alternatives.map(esc).join(', ')+'</small>' : ''}
+    <p class="evidence-summary"><b>Evidencias</b> · ${esc(evidenceSummaryText(c))}</p>
+    <small>Vencimiento: ${when(c.due)} · Heredado: ${c.uses || 0} usos y nivel ${c.level || 0} (sin ejemplos inventados)</small>
+    <details class="evidence-panel" ${(Array.isArray(c.evidence) && c.evidence.length) || editingEvidence === 'new::'+c.id ? 'open' : ''}>
+      <summary>Cronología editable (${Array.isArray(c.evidence) ? c.evidence.length : 0})</summary>
+      ${evidenceTimeline(c)}
+      ${editingEvidence === 'new::'+c.id ? evidenceEditor(c, null) : ''}
+      <div class="actions">${button('Añadir evidencia','evidence-new',c.id)}</div>
+    </details>
     <div class="actions">${button('Practicar','recall',i)}${button('Editar','edit',i)}${button('Eliminar','remove',i)}</div></article>`).join('')}`;
 }
 function progress() {
+  const params = hashParams();
+  const targetSession = params.get('session');
+  const targetTurn = params.get('turn');
+  turnTarget = targetSession ? {session:targetSession,
+    turn:targetTurn !== null && targetTurn !== '' ? Number(targetTurn) : null} : null;
   const allObservations = db.history.flatMap(r => (r.items || []).map((c,i)=>observationView(r,c,i)));
   const active = allObservations.filter(o => o.included);
   const counts = {error:0, optional:0, transcription:0, other:0};
@@ -955,10 +1083,14 @@ function render() {
   const page = route();
   updateBadge();
   const pages = {home,practice,library,progress,settings,chat};
-  document.querySelectorAll('nav a').forEach(a=>a.classList.toggle('active',a.hash==='#'+page));
+  document.querySelectorAll('nav a').forEach(a=>a.classList.toggle('active',a.hash.slice(1).split('?')[0]===page));
   $('view').innerHTML = '<fieldset id="panel">'+(Object.hasOwn(pages,page)?pages[page]:home)()+'</fieldset>';
   $('panel').disabled = busy;
   if ($('log')) $('log').scrollTop = $('log').scrollHeight;
+  if (route()==='progress') {
+    const target = document.querySelector('.turn-target');
+    if (target) requestAnimationFrame(()=>target.scrollIntoView({block:'center'}));
+  }
   if ($('filter')) $('filter').onchange = e=>{filter=e.target.value;render();};
   if ($('draft')) {
     $('draft').oninput = e=>{
@@ -995,7 +1127,7 @@ async function begin(scene) {
     db.current = null;
   }
   const now = Date.now();
-  const s = {...scene, session:jobId(), lines:[scene.opener || ''], aids:0, draft:'',
+  const s = {...scene, session:jobId(), lines:[scene.opener || ''], aids:0, clues:{}, draft:'',
     metrics:{}, turnMeta:[{created_at:now, model:null, ms:null}], createdAt:now, updatedAt:now};
   s.id = s.session;
   try {
@@ -1018,15 +1150,19 @@ async function custom(topic) {
   const scene = await request('scene',{topic:topic.slice(0,1200)});
   if (['practice','progress','home'].includes(route())) return begin({...scene,kind:'Personalizada'});
 }
-async function addCard(phrase,cue) {
+async function addCard(phrase,cue,alternatives='') {
   if (!phrase || !cue) throw Error('Escribe la expresión y la pista.');
   const normalized = phrase.trim().toLowerCase();
   if (db.cards.some(c=>c.phrase.toLowerCase()===normalized)) throw Error('Ya está en Mi inglés.');
   // El servidor guarda la expresión de forma idempotente: reintentar no duplica.
   // Si la escritura falla, esta función lanza y la sugerencia sigue disponible.
+  const altList = Array.isArray(alternatives) ? alternatives
+    : String(alternatives || '').split(',').map(part=>part.trim()).filter(Boolean);
+  const body = {phrase:phrase.trim(), cue:cue.trim()};
+  if (altList.length) body.alternatives = altList;
   const result = await fetchJson('/api/studio/card', {
     method:'POST', headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({phrase:phrase.trim(), cue:cue.trim()})
+    body:JSON.stringify(body)
   });
   const stored = cardToLocal(result.card);
   versions.cards = versions.cards || {};
@@ -1298,13 +1434,30 @@ function resumePending() {
     else void submitReview(job);
   }
 }
+function applyEvidenceResult(result) {
+  const card = db.cards.find(c => c.id === (result.card_id || result.evidence?.card_id));
+  if (!card) return;
+  if (result.summary) card.summary = result.summary;
+  if (Array.isArray(result.card_evidence)) card.evidence = result.card_evidence;
+  else if (result.evidence) {
+    const index = card.evidence.findIndex(ev => ev.id === result.evidence.id);
+    if (index >= 0) card.evidence[index] = result.evidence;
+    else card.evidence.push(result.evidence);
+  }
+}
+async function evidenceRequest(payload) {
+  return fetchJson('/api/studio/evidence', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body:JSON.stringify(payload)
+  });
+}
 function finish(s, remembered=false) {
   if (!s || s.lines.length<3) return;
-  const words = s.lines.filter((_,i)=>i%2).join('\n').toLowerCase();
   const cards = db.cards.map(card => ({...card}));
+  // El conteo de usos por subcadena desparece: las evidencias las deriva el
+  // servidor desde los turnos. Se conserva la valoración explícita del repaso.
   for (const card of cards) {
     if (card.phrase===s.target) grade(card,!s.aids && remembered);
-    else if (!s.tutor && !s.aids && words.includes(card.phrase.toLowerCase())) card.uses++;
   }
   const changed = cards.filter((card, index) =>
     card.level !== db.cards[index].level || card.uses !== db.cards[index].uses
@@ -1317,10 +1470,14 @@ function finish(s, remembered=false) {
     title:s.title, aids:s.aids, state:'queued', attempt:1, jobCreatedAt:now, error:null};
   job.reviewId = job.id;
   const reviewState = toReviewState(job, 'pending');
-  const state = {sessions:[toSessionState(s, 'closed')], pending:[reviewState]};
+  const closed = toSessionState(s, 'closed', {remembered: !!remembered,
+    outcome: remembered ? 'remembered' : 'review'});
+  const state = {sessions:[closed], pending:[reviewState]};
   if (changed.length) state.cards = changed.map(toCardState);
-  return sendState(state, {onSuccess: () => {
-    db.cards = cards;
+  return sendState(state, {onSuccess: (result) => {
+    const serverCards = result?.state?.cards;
+    db.cards = Array.isArray(serverCards) ? serverCards.map(cardToLocal) : cards;
+    if (Array.isArray(result?.state?.evidence)) db.evidence = result.state.evidence;
     job.version = versions.reviews?.[job.reviewId];
     job.jobVersion = versions.jobs?.[job.id];
     db.pending.unshift(job);
@@ -1387,7 +1544,9 @@ async function act(action,id) {
     case 'listen': return speak(s.lines[id]);
     case 'stop': return silence();
     case 'undo': {
+      const oldLength = s.lines.length;
       s.draft=s.lines.splice(-2)[0];
+      if (s.clues) { delete s.clues[String(oldLength-1)]; delete s.clues[String(oldLength-2)]; }
       s.updatedAt=Date.now();
       cancelDraftSave();
       await sendState({current:toSessionState(s, 'open')}, {onSuccess:() => render()});
@@ -1401,6 +1560,16 @@ async function act(action,id) {
     case 'help': {
       const answer=await request('help',{session:s.session,lines:s.lines,question:$('question').value.trim() || 'Give me a useful phrase.'});
       if ($('clue')) $('clue').textContent=answer.text;
+      if (s) {
+        const turn = s.lines.length;
+        s.clues ??= {};
+        const level = s.target && answer.text && answer.text.toLowerCase().includes(String(s.target).toLowerCase()) ? 3 : 1;
+        s.clues[String(turn)] = Math.max(s.clues[String(turn)]||0, level);
+        s.aids = (s.aids||0) + 1;
+        s.updatedAt = Date.now();
+        cancelDraftSave();
+        void sendState({current:toSessionState(s,'open')}, {onSuccess: () => render()}).catch(()=>{});
+      }
       return;
     }
     case 'finish': return finish(s,id==='yes');
@@ -1426,7 +1595,40 @@ async function act(action,id) {
     case 'retry': return tutor(r.next,r.focus);
     case 'transfer': return custom('New context to practise '+r.focus+' Target: '+r.items.map(i=>i.phrase).filter(Boolean).join(', '));
     case 'keep': return addCard(r.items[index].phrase,r.items[index].cue);
-    case 'add': return addCard($('phrase').value.trim(),$('cue').value.trim());
+    case 'add': return addCard($('phrase').value.trim(),$('cue').value.trim(),$('alternatives')?.value || '');
+    case 'evidence-new': editingEvidence='new::'+id; return render();
+    case 'evidence-cancel': editingEvidence=null; return render();
+    case 'evidence-edit': editingEvidence=id; return render();
+    case 'evidence-confirm':
+      applyEvidenceResult(await evidenceRequest({id, action:'confirm'}));
+      notice('Evidencia confirmada.'); return render();
+    case 'evidence-delete': {
+      if (!confirm('¿Eliminar esta evidencia de la cronología?')) return;
+      applyEvidenceResult(await evidenceRequest({id, action:'delete'}));
+      notice('Evidencia eliminada.'); return render();
+    }
+    case 'evidence-save': {
+      const newItem = String(id).startsWith('new::');
+      const kind = $('ev-kind-'+id)?.value;
+      const dateValue = $('ev-date-'+id)?.value || '';
+      const occurred = Date.parse(dateValue);
+      if (!Number.isFinite(occurred) || occurred < 0) throw Error('Indica una fecha válida.');
+      const payload = {
+        action: newItem ? 'record' : 'update',
+        kind,
+        occurred_at: occurred,
+        task_type: ($('ev-task-'+id)?.value || '').trim(),
+        max_clue: Number($('ev-clue-'+id)?.value || 0),
+        origin: ($('ev-origin-'+id)?.value || '').trim() || 'manual',
+        note: ($('ev-note-'+id)?.value || '').trim()
+      };
+      if (newItem) payload.card_id = String(id).slice('new::'.length);
+      else payload.id = id;
+      applyEvidenceResult(await evidenceRequest(payload));
+      editingEvidence = null;
+      notice(newItem ? 'Evidencia añadida.' : 'Evidencia guardada.');
+      return render();
+    }
     case 'observe-accept': return observe(id,'accept');
     case 'observe-discard': return observe(id,'discard');
     case 'observe-undo': return observe(id,'undo');
@@ -1441,11 +1643,16 @@ async function act(action,id) {
     case 'edit': {
       const phrase=prompt('Expresión',c.phrase)?.trim();
       const cue=phrase && prompt('Situación',c.cue)?.trim();
-      if (cue && (phrase!==c.phrase || cue!==c.cue)) {
-        const updated={...c, phrase, cue, updatedAt:Date.now()};
+      const altInput = cue ? prompt('Alternativas válidas separadas por coma (opcional)', (c.alternatives||[]).join(', ')) : null;
+      const alternatives = altInput === null ? (c.alternatives||[])
+        : altInput.split(',').map(part=>part.trim()).filter(Boolean);
+      const changed = phrase && cue && (phrase!==c.phrase || cue!==c.cue
+        || alternatives.join('\n') !== (c.alternatives||[]).join('\n'));
+      if (changed) {
+        const updated={...c, phrase, cue, alternatives, updatedAt:Date.now()};
         await sendState({cards:[toCardState(updated)]}, {onSuccess:() => {
-          c.phrase=updated.phrase; c.cue=updated.cue; c.updatedAt=updated.updatedAt;
-          c.version=versions.cards?.[c.id];
+          c.phrase=updated.phrase; c.cue=updated.cue; c.alternatives=alternatives;
+          c.updatedAt=updated.updatedAt; c.version=versions.cards?.[c.id];
         }});
       }
       break;
@@ -1528,6 +1735,10 @@ $('view').addEventListener('toggle', e=>{
   if (e.target.open && route()==='chat' && db.current && db.current.lastAid!==db.current.lines.length) {
     db.current.lastAid=db.current.lines.length;
     db.current.aids++;
+    db.current.clues ??= {};
+    const turn = db.current.lines.length;
+    const level = db.current.target ? 3 : 2;
+    db.current.clues[String(turn)] = Math.max(db.current.clues[String(turn)]||0, level);
     db.current.updatedAt=Date.now();
     cancelDraftSave();
     sendState({current:toSessionState(db.current, 'open')}, {onSuccess:() => render()}).catch(()=>{});

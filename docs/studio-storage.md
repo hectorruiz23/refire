@@ -22,10 +22,14 @@ Tablas:
 - `turns`: turnos de una sesión (`session_id` FK con borrado en cascada, `position`
   entero desde 0 y único por sesión, `author` `assistant|user`, `content`, `model`, `ms`,
   `created_at`). El orden del diálogo es siempre `ORDER BY position ASC`; `position`
-  coincide con el índice de la lista recibida.
+  coincide con el índice de la lista recibida. RF-24 añade `clues` (JSON opcional
+  `{"<índice de turno>": <nivel de pista>}`) para que la pista máxima se evalúe por
+  turno y no contamine los demás.
 - `preferences`: fila única (`id = 1`) con `data` JSON, `updated_at` y `version`.
 - `cards`: tarjetas de vocabulario (`id`, `phrase`, `cue`, `level`, `uses`, `due`,
-  `created_at`, `updated_at`, `version`).
+  `created_at`, `updated_at`, `version`). RF-24 añade `alternatives` (lista JSON de
+  sinónimos válidos; se omite en la salida si está vacía para conservar el contrato
+  anterior).
 - `reviews`: revisión asociada a una sesión (`id`, `session_id` FK, `status`
   `pending|done|failed`, `goal`, `kind`, `title`, `model`, `turns_count`, `aids`,
   `strength`, `focus`, `next`, `items` JSON, `error_code`, `error_detail`, `created_at`,
@@ -40,6 +44,13 @@ Tablas:
   `result_json`. Guarda la huella de la petición para detectar reenvíos y el resultado
   original para recuperarlo desde SSE; no aparece en `load_state()` ni en la exportación.
   Las bases anteriores a RF-21 la reciben al abrirse sin cambiar `SCHEMA_VERSION`.
+- `evidence` (RF-24): evidencias trazables de recuperación de una tarjeta (`id`,
+  `card_id` FK con borrado en cascada, `phrase`, `kind`, `occurred_at`, `session_id`,
+  `turn`, `task_type`, `max_clue`, `origin`, `status`, `quote`, `note`, `outcome`,
+  `matched_text`, `used_expression`, `created_at`, `updated_at`, `version`).
+  `kind` es `recognition|assisted|recall|spontaneous`; `status` es
+  `confirmed|pending|dismissed`. Las bases anteriores la reciben al abrirse sin cambiar
+  `SCHEMA_VERSION`, igual que `job_meta`.
 
 Todas las marcas de tiempo son enteros en **milisegundos** (`Date.now()`). Las fechas de
 creación no cambian al actualizar; `updated_at` se guarda tal cual si viene en el registro
@@ -72,6 +83,9 @@ Operaciones de dominio (misma semántica de versión y transacciones):
   `list_reviews(status=None)`, `delete_review(id)`.
 - `save_job(data, expected_version=None)`, `get_job(id)`, `list_jobs(review_id=None)`,
   `delete_job(id)`.
+- `save_evidence(data, expected_version=None, dedupe=False)`, `get_evidence(id)`,
+  `list_evidence(card_id=None, session_id=None, status=None)`, `delete_evidence(id)`.
+  `dedupe=True` devuelve `status = "exists"` sin duplicar un id ya guardado.
 
 `save_session` acepta `turns` como lista de objetos `{author, content, model?, ms?,
 created_at?}` o `lines` como lista de textos (paridad: índice par `assistant`, impar
@@ -187,3 +201,44 @@ lectura de decisiones y citas sin romper el contrato anterior:
 Las ediciones del diálogo de la sesión que borran la cita de un turno invalidan
 la observación afectada hasta revisarla de nuevo; las citas de otras revisiones
 no cambian.
+
+
+## Evidencias de recuperación (RF-24)
+
+`Mi inglés` deja de contar usos por subcadena en `finish()`. Al cerrar una sesión (o
+con `POST /api/studio/evidence` y `action: "process"`) el servidor deriva evidencias
+fechadas y deduplicadas de los turnos del alumno. Solo cuentan palabras completas
+(`run` no coincide con `running`), nunca los turnos del interlocutor y la pista se
+evalúa aislada por turno (`clues`). Un id determinista por tarjeta/sesión/turno hace
+que procesar dos veces el mismo turno no duplique nada.
+
+- `kind`: `recognition` (reconocimiento declarado, incluida la alternativa válida que
+  logra el objetivo), `assisted` (uso con pista o repetición de pista), `recall`
+  (recuperación solicitada al abrir una sesión con `target`) y `spontaneous` (uso
+  espontáneo observado en un turno del alumno). Si el turno repite la frase del
+  interlocutor, queda `spontaneous` con `status = "pending"` y `origin = "interlocutor"`
+  para confirmar; no suma al resumen hasta confirmarla.
+- Cada evidencia guarda `phrase`, `occurred_at` (ms), `session_id`, `turn`,
+  `task_type` (el `kind` de la sesión o `task_type` explícito), `max_clue`
+  (0 sin pista, 1 breve, 2 ayuda, 3 máxima) y `origin` (`observed`, `clue`,
+  `interlocutor`, `declared`, `valid_alternative`, `session_target`, `manual`).
+- `alternatives` en la tarjeta (o en la sesión) contiene sinónimos válidos. Usar una
+  alternativa en una sesión con `target` registra `recognition` con
+  `origin = "valid_alternative"`, `outcome = "achieved"`, `used_expression = false`:
+  no se atribuye uso de la expresión buscada ni se crea evidencia negativa.
+- `GET /api/studio/state` añade a cada tarjeta `evidence` (cronología ordenada),
+  `summary`/`evidence_summary` (`counts`, `total`, `pending`, `due`, `legacy` con los
+  `uses`/`level` históricos) y en el estado raíz `evidence` y `evidence_summary`.
+  Los `uses` y `level` antiguos se conservan como datos heredados sin inventar
+  ejemplos. El vencimiento (`due`) y el dominio se muestran aparte; la consolidación
+  automática de evidencias en un nivel queda abierta hasta acordar el criterio.
+- `GET /api/studio/cards/evidence` (alias `/api/studio/card/evidence`,
+  `/api/studio/recoveries`), `GET /api/studio/evidence` incluye `cards`,
+  `recoveries` y `recovery_profile` además del contrato de RF-23.
+- `POST /api/studio/evidence`: `action: "record|update|edit|confirm|delete|process"`
+  (también acepta un registro directo con `card_id`/`phrase` y `kind`). `record`
+  deduplica por id determinista cuando hay sesión/turno; `update` edita fecha, tipo,
+  tarea, pista, origen, nota o estado; `confirm` pasa `pending` a `confirmed`;
+  `delete` borra y devuelve el resumen y la cronología actualizados. Errores:
+  `422 invalid_evidence`, `404 evidence_not_found`, `409 version_conflict`.
+  `POST /api/studio/delete` acepta también `entity: "evidence"`.
