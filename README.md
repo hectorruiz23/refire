@@ -20,8 +20,12 @@ a 1, 3, 7, 14 y 30 días. Si necesitas ayuda vuelve a proponer la expresión tra
 El contador de usos busca coincidencias textuales en escenas sin ayuda. Progreso muestra
 las conversaciones y revisiones, sin asignar niveles oficiales.
 
-El navegador guarda los datos del profesor en localStorage, separados por dirección, puerto
-y perfil. Usa una pestaña a la vez. Desde Preferencias puedes exportarlos o borrarlos.
+El estudio guarda tus conversaciones, revisiones, expresiones y preferencias en SQLite
+(`REFIRE_DATA/studio.sqlite3`), dentro del equipo. Al abrir la app por primera vez en un
+navegador que ya tenga la copia antigua de `refire.studio.1`, muestra un recuento y pide
+confirmación antes de importarla; conserva la copia local y permite exportarla. Usa una
+pestaña a la vez: si otra pestaña guarda antes, verás las opciones de recuperación y tu
+borrador se mantiene. Desde Preferencias puedes exportar la copia del servidor o borrarla.
 La exportación contiene las conversaciones. El audio del profesor se procesa localmente
 y el texto se envía al proveedor configurado. El personaje recibe hasta 24 intervenciones
 y la revisión utiliza las últimas 40. Sam recibe también tus notas y objetivos recientes.

@@ -1,0 +1,1109 @@
+"""Servicio del estudio: estado HTTP, importación de localStorage y exportación.
+
+La base sigue siendo ``lib/store.py`` (M1A). Este módulo traduce el documento
+antiguo de ``localStorage`` (``refire.studio.1``) al estado del almacén, valida
+tipos y tamaños, y expone las operaciones que necesita ``app.py``.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from collections import OrderedDict
+
+from . import store
+
+MAX_TEXT = 4000
+MAX_LONG_TEXT = 10000
+MAX_ID = 200
+MAX_RECORDS = 5000
+MAX_TURNS = 1000
+MAX_ITEMS = 50
+MAX_ITEM_JSON = 100000
+MAX_PREFS_JSON = 200000
+
+ENTITY_TYPES = ("session", "card", "review", "job")
+JOB_STATES = ("queued", "running", "done", "failed")
+REVIEW_STATES = ("pending", "done", "failed")
+SESSION_STATES = ("open", "closed")
+
+
+class StudioError(Exception):
+    """Error con código HTTP estable para ``app.py``."""
+
+    code = "studio_error"
+    status = 422
+
+    def __init__(self, detail: str, *, code: str | None = None, status: int | None = None):
+        super().__init__(detail)
+        self.detail = detail
+        if code is not None:
+            self.code = code
+        if status is not None:
+            self.status = status
+
+
+class InvalidImport(StudioError):
+    code = "invalid_import"
+    status = 422
+
+
+class InvalidState(StudioError):
+    code = "invalid_state"
+    status = 422
+
+
+class ImportConfirmationRequired(StudioError):
+    code = "confirmation_required"
+    status = 409
+
+    def __init__(self, detail: str, counts: dict):
+        super().__init__(detail)
+        self.counts = counts
+
+
+class NotFound(StudioError):
+    code = "not_found"
+    status = 404
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def fingerprint(*parts) -> str:
+    """Huella determinista de 32 hex para registros antiguos sin identificador."""
+    raw = json.dumps(parts, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+# --- validación genérica ----------------------------------------------------
+
+
+def _obj(value, label, exc=InvalidImport):
+    if not isinstance(value, dict):
+        raise exc("%s debe ser un objeto." % label)
+    return value
+
+
+def _list(value, label, *, limit=MAX_RECORDS, exc=InvalidImport, default_empty=False):
+    if value is None:
+        if default_empty:
+            return []
+        raise exc("%s debe ser una lista." % label)
+    if not isinstance(value, list):
+        raise exc("%s debe ser una lista." % label)
+    if len(value) > limit:
+        raise exc("%s supera el límite de %d elementos." % (label, limit))
+    return value
+
+
+def _text(value, label, *, default="", limit=MAX_TEXT, exc=InvalidImport, required=False):
+    if value is None:
+        if required:
+            raise exc("%s es obligatorio." % label)
+        return default
+    if not isinstance(value, str):
+        raise exc("%s debe ser texto." % label)
+    if len(value) > limit:
+        raise exc("%s supera el límite de %d caracteres." % (label, limit))
+    if required and not value.strip():
+        raise exc("%s no puede estar vacío." % label)
+    return value
+
+
+def _opt_text(value, label, *, limit=MAX_TEXT, exc=InvalidImport):
+    if value is None:
+        return None
+    return _text(value, label, limit=limit, exc=exc)
+
+
+def _bool(value, label, *, default=False, exc=InvalidImport):
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        raise exc("%s debe ser booleano." % label)
+    return value
+
+
+def _int(value, label, *, default=None, min_value=0, max_value=None, exc=InvalidImport):
+    if value is None:
+        if default is None:
+            return None
+        return default
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise exc("%s debe ser un entero." % label)
+    if value < min_value or (max_value is not None and value > max_value):
+        raise exc("%s está fuera de rango." % label)
+    return value
+
+
+def _identifier(value, label, *, exc=InvalidImport):
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise exc("%s debe ser un identificador no vacío." % label)
+    if len(value) > MAX_ID:
+        raise exc("%s supera el límite de %d caracteres." % (label, MAX_ID))
+    return value
+
+
+def _record_time(record: dict, keys, *, default=None, exc=InvalidImport):
+    for key in keys:
+        if key in record and record[key] is not None:
+            return _int(record[key], key, min_value=0, exc=exc)
+    return default
+
+
+def _items(value, label, *, exc=InvalidImport):
+    if value is None:
+        return []
+    items = _list(value, label, limit=MAX_ITEMS, exc=exc)
+    clean = []
+    for index, raw in enumerate(items):
+        item = _obj(raw, "%s[%d]" % (label, index), exc)
+        for key in ("said", "better", "why", "phrase", "cue"):
+            if key in item and item[key] is not None and not isinstance(item[key], str):
+                raise exc("%s[%d].%s debe ser texto." % (label, index, key))
+            if isinstance(item.get(key), str) and len(item[key]) > MAX_TEXT:
+                raise exc("%s[%d].%s supera el límite de tamaño." % (label, index, key))
+        try:
+            encoded = json.dumps(item, ensure_ascii=False)
+        except (TypeError, ValueError) as error:
+            raise exc("%s[%d] no es JSON válido." % (label, index)) from error
+        if len(encoded) > MAX_ITEM_JSON:
+            raise exc("%s[%d] supera el límite de tamaño." % (label, index))
+        clean.append(item)
+    return clean
+
+
+def _dialogue(value, label, *, exc=InvalidImport):
+    if value is None:
+        return []
+    lines = _list(value, label, limit=MAX_TURNS, exc=exc)
+    result = []
+    for index, line in enumerate(lines):
+        if not isinstance(line, str):
+            raise exc("%s[%d] debe ser texto." % (label, index))
+        if len(line) > MAX_TEXT:
+            raise exc("%s[%d] supera el límite de %d caracteres." % (label, index, MAX_TEXT))
+        result.append(line)
+    return result
+
+
+# --- normalización de la copia antigua de localStorage ----------------------
+
+
+def _normalize_current(value):
+    if value is None:
+        return None
+    record = _obj(value, "current")
+    raw_id = _identifier(record.get("session") or record.get("id"), "current.session")
+    lines_raw = record.get("lines")
+    if lines_raw is None and isinstance(record.get("opener"), str):
+        lines_raw = [record["opener"]]
+    if lines_raw is None:
+        lines_raw = []
+    lines = _list(lines_raw, "current.lines", limit=MAX_TURNS)
+    for index, line in enumerate(lines):
+        if not isinstance(line, str):
+            raise InvalidImport("current.lines[%d] debe ser texto." % index)
+        if len(line) > MAX_TEXT:
+            raise InvalidImport(
+                "current.lines[%d] supera el límite de %d caracteres." % (index, MAX_TEXT)
+            )
+
+    title = _text(record.get("title"), "current.title")
+    kind = _text(record.get("kind"), "current.kind")
+    goal = _text(record.get("goal"), "current.goal")
+    role = _text(record.get("role"), "current.role")
+    tutor = _bool(record.get("tutor"), "current.tutor", default=False)
+    target = _text(record.get("target"), "current.target")
+    hint = _text(record.get("hint"), "current.hint")
+    draft = _text(record.get("draft"), "current.draft")
+    aids = _int(record.get("aids"), "current.aids", default=0)
+
+    metrics = record.get("metrics")
+    if metrics is not None and not isinstance(metrics, dict):
+        raise InvalidImport("current.metrics debe ser un objeto.")
+    if metrics is not None and len(metrics) > MAX_TURNS * 2:
+        raise InvalidImport("current.metrics supera el límite de tamaño.")
+    metric_values = {}
+    for key, meta in (metrics or {}).items():
+        if not isinstance(key, str) or not key.isdigit():
+            raise InvalidImport("current.metrics necesita índices numéricos.")
+        index = int(key)
+        if index >= len(lines):
+            continue
+        if not isinstance(meta, dict):
+            raise InvalidImport("current.metrics[%s] debe ser un objeto." % key)
+        model = _opt_text(meta.get("model"), "current.metrics[%s].model" % key, limit=MAX_ID)
+        ms = _int(meta.get("ms"), "current.metrics[%s].ms" % key, default=None, min_value=0)
+        metric_values[index] = (model, ms)
+
+    created_at = _record_time(record, ("created_at", "time", "updated_at"))
+    if created_at is None:
+        created_at = _now_ms()
+    updated_at = _record_time(
+        record, ("updated_at", "time", "created_at"), default=created_at
+    )
+    if raw_id is None:
+        raw_id = fingerprint("session-current", title, kind, goal, role, tutor, lines)
+
+    turns = []
+    for index, content in enumerate(lines):
+        model, ms = metric_values.get(index, (None, None))
+        turns.append({
+            "author": "assistant" if index % 2 == 0 else "user",
+            "content": content,
+            "model": model,
+            "ms": ms,
+            "created_at": created_at,
+        })
+    return {
+        "id": raw_id,
+        "title": title,
+        "kind": kind,
+        "goal": goal,
+        "role": role,
+        "tutor": tutor,
+        "target": target,
+        "hint": hint,
+        "draft": draft,
+        "aids": aids,
+        "status": "open",
+        "created_at": created_at,
+        "updated_at": updated_at,
+        "turns": turns,
+    }
+
+
+def _closed_session(session_id, *, title, kind, goal, aids, dialogue, moment):
+    return {
+        "id": session_id,
+        "title": title,
+        "kind": kind,
+        "goal": goal,
+        "role": "",
+        "tutor": False,
+        "target": "",
+        "hint": "",
+        "draft": "",
+        "aids": aids,
+        "status": "closed",
+        "created_at": moment,
+        "updated_at": moment,
+        "turns": [
+            {
+                "author": "assistant" if index % 2 == 0 else "user",
+                "content": line,
+                "model": None,
+                "ms": None,
+                "created_at": moment,
+            }
+            for index, line in enumerate(dialogue)
+        ],
+    }
+
+
+def _ensure_closed_session(sessions_by_id, session_id, *, title, kind, goal, aids,
+                           dialogue, moment):
+    if session_id in sessions_by_id:
+        return
+    sessions_by_id[session_id] = _closed_session(
+        session_id, title=title, kind=kind, goal=goal, aids=aids,
+        dialogue=dialogue, moment=moment,
+    )
+
+
+def _normalize_history(raw_items, sessions_by_id):
+    reviews = []
+    seen = set()
+    for index, raw in enumerate(raw_items):
+        record = _obj(raw, "history[%d]" % index)
+        title = _text(record.get("title"), "history[%d].title" % index)
+        kind = _text(record.get("kind"), "history[%d].kind" % index)
+        goal = _text(record.get("goal"), "history[%d].goal" % index)
+        model = _opt_text(record.get("model"), "history[%d].model" % index, limit=MAX_ID)
+        dialogue = _dialogue(
+            record.get("dialogue", record.get("lines")), "history[%d].dialogue" % index
+        )
+        items = _items(record.get("items"), "history[%d].items" % index)
+        strength = _text(record.get("strength"), "history[%d].strength" % index)
+        focus = _text(record.get("focus"), "history[%d].focus" % index)
+        next_goal = _text(record.get("next"), "history[%d].next" % index)
+        aids = _int(record.get("aids"), "history[%d].aids" % index, default=0)
+        turns_count = _int(record.get("turns_count"), "history[%d].turns_count" % index)
+        if turns_count is None:
+            turns_count = _int(record.get("turns"), "history[%d].turns" % index)
+        if turns_count is None:
+            turns_count = len(dialogue) // 2
+        raw_id = _identifier(record.get("id"), "history[%d].id" % index)
+        raw_session = _identifier(
+            record.get("session") or record.get("session_id"),
+            "history[%d].session" % index,
+        )
+        time_present = any(
+            record.get(key) is not None for key in ("time", "created_at", "updated_at")
+        )
+        created_at = _record_time(record, ("time", "created_at", "updated_at"))
+        if created_at is None:
+            created_at = _now_ms()
+        updated_at = _record_time(
+            record, ("updated_at", "time", "created_at"), default=created_at
+        )
+        if raw_id is None:
+            raw_id = fingerprint(
+                "review-history", raw_session, title, kind, goal, model,
+                created_at if time_present else None, turns_count, aids,
+                strength, focus, next_goal, dialogue, items,
+            )
+        if raw_id in seen:
+            raise InvalidImport("history repite el identificador %s." % raw_id)
+        seen.add(raw_id)
+        if raw_session is None:
+            raw_session = fingerprint("session-history", raw_id)
+        _ensure_closed_session(
+            sessions_by_id, raw_session, title=title, kind=kind, goal=goal,
+            aids=aids, dialogue=dialogue, moment=created_at,
+        )
+        reviews.append({
+            "id": raw_id,
+            "session_id": raw_session,
+            "status": "done",
+            "goal": goal,
+            "kind": kind,
+            "title": title,
+            "model": model,
+            "turns_count": turns_count,
+            "aids": aids,
+            "strength": strength,
+            "focus": focus,
+            "next": next_goal,
+            "items": items,
+            "error_code": None,
+            "error_detail": None,
+            "created_at": created_at,
+            "updated_at": updated_at,
+        })
+    return reviews
+
+
+def _normalize_pending(raw_items, sessions_by_id):
+    reviews = []
+    seen_reviews = set()
+    for index, raw in enumerate(raw_items):
+        record = _obj(raw, "pending[%d]" % index)
+        title = _text(record.get("title"), "pending[%d].title" % index)
+        kind = _text(record.get("kind"), "pending[%d].kind" % index)
+        goal = _text(record.get("goal"), "pending[%d].goal" % index)
+        model = _opt_text(record.get("model"), "pending[%d].model" % index, limit=MAX_ID)
+        dialogue = _dialogue(
+            record.get("dialogue", record.get("lines")), "pending[%d].dialogue" % index
+        )
+        items = _items(record.get("items"), "pending[%d].items" % index)
+        strength = _text(record.get("strength"), "pending[%d].strength" % index)
+        focus = _text(record.get("focus"), "pending[%d].focus" % index)
+        next_goal = _text(record.get("next"), "pending[%d].next" % index)
+        aids = _int(record.get("aids"), "pending[%d].aids" % index, default=0)
+        turns_count = _int(record.get("turns_count"), "pending[%d].turns_count" % index)
+        if turns_count is None:
+            turns_count = _int(record.get("turns"), "pending[%d].turns" % index)
+        if turns_count is None:
+            turns_count = len(dialogue) // 2
+        raw_job_id = _identifier(record.get("id"), "pending[%d].id" % index)
+        raw_review_id = _identifier(
+            record.get("review_id") or record.get("reviewId"),
+            "pending[%d].review_id" % index,
+        )
+        raw_session = _identifier(
+            record.get("session") or record.get("session_id"),
+            "pending[%d].session" % index,
+        )
+        error_text = _opt_text(record.get("error"), "pending[%d].error" % index)
+        if error_text is None:
+            error_text = _opt_text(
+                record.get("error_detail"), "pending[%d].error_detail" % index
+            )
+        error_code = _opt_text(
+            record.get("error_code"), "pending[%d].error_code" % index, limit=MAX_ID
+        )
+        state_raw = record.get("state")
+        if state_raw is not None:
+            if not isinstance(state_raw, str) or state_raw not in JOB_STATES:
+                raise InvalidImport("pending[%d].state no es un estado válido." % index)
+        attempt = _int(record.get("attempt"), "pending[%d].attempt" % index,
+                       default=1, min_value=1, max_value=1000000)
+        started_at = _int(record.get("started_at"), "pending[%d].started_at" % index)
+        finished_at = _int(record.get("finished_at"), "pending[%d].finished_at" % index)
+        time_present = any(
+            record.get(key) is not None for key in ("time", "created_at", "updated_at")
+        )
+        created_at = _record_time(record, ("time", "created_at", "updated_at"))
+        if created_at is None:
+            created_at = _now_ms()
+        updated_at = _record_time(
+            record, ("updated_at", "time", "created_at"), default=created_at
+        )
+        if raw_job_id is None:
+            raw_job_id = fingerprint(
+                "job-pending", raw_session, raw_review_id, title, kind, goal, model,
+                created_at if time_present else None, turns_count, aids, dialogue,
+                error_text, attempt,
+            )
+        if raw_review_id is None:
+            raw_review_id = raw_job_id
+        if raw_session is None or raw_session == raw_job_id:
+            raw_session = fingerprint("session-pending", raw_job_id)
+        if raw_review_id in seen_reviews:
+            raise InvalidImport("pending repite el identificador de revisión %s." % raw_review_id)
+        seen_reviews.add(raw_review_id)
+
+        job_state = state_raw or ("failed" if (error_text or error_code) else "queued")
+        if error_text or error_code:
+            job_state = "failed"
+            if not error_code:
+                error_code = "review_failed"
+            if not error_text:
+                error_text = "La revisión falló."
+        elif job_state == "failed":
+            error_code = error_code or "review_failed"
+            error_text = error_text or "La revisión falló."
+        review_status = "failed" if job_state == "failed" else "pending"
+
+        _ensure_closed_session(
+            sessions_by_id, raw_session, title=title, kind=kind, goal=goal,
+            aids=aids, dialogue=dialogue, moment=created_at,
+        )
+        job = {
+            "id": raw_job_id,
+            "review_id": raw_review_id,
+            "session_id": raw_session,
+            "attempt": attempt,
+            "kind": "review",
+            "state": job_state,
+            "model": model,
+            "error_code": error_code if job_state == "failed" else None,
+            "error_detail": error_text if job_state == "failed" else None,
+            "created_at": created_at,
+            "updated_at": updated_at,
+        }
+        if started_at is not None:
+            job["started_at"] = started_at
+        if finished_at is not None:
+            job["finished_at"] = finished_at
+        reviews.append({
+            "id": raw_review_id,
+            "session_id": raw_session,
+            "status": review_status,
+            "goal": goal,
+            "kind": kind,
+            "title": title,
+            "model": model,
+            "turns_count": turns_count,
+            "aids": aids,
+            "strength": strength,
+            "focus": focus,
+            "next": next_goal,
+            "items": items,
+            "error_code": error_code if review_status == "failed" else None,
+            "error_detail": error_text if review_status == "failed" else None,
+            "created_at": created_at,
+            "updated_at": updated_at,
+            "job": job,
+        })
+    return reviews
+
+
+def _normalize_cards(raw_items):
+    cards = []
+    seen = set()
+    for index, raw in enumerate(raw_items):
+        record = _obj(raw, "cards[%d]" % index)
+        phrase = _text(record.get("phrase"), "cards[%d].phrase" % index,
+                       limit=500, required=True)
+        cue = _text(record.get("cue"), "cards[%d].cue" % index, limit=2000)
+        raw_id = _identifier(record.get("id"), "cards[%d].id" % index)
+        if raw_id is None:
+            raw_id = fingerprint("card", phrase.strip().casefold(), cue.strip().casefold())
+        if raw_id in seen:
+            raise InvalidImport("cards repite el identificador %s." % raw_id)
+        seen.add(raw_id)
+        level = _int(record.get("level"), "cards[%d].level" % index, default=0)
+        uses = _int(record.get("uses"), "cards[%d].uses" % index, default=0)
+        due = _int(record.get("due"), "cards[%d].due" % index, default=None)
+        if due is None:
+            due = _now_ms()
+        created_at = _record_time(record, ("created_at",))
+        if created_at is None:
+            created_at = due
+        updated_at = _record_time(record, ("updated_at",), default=created_at)
+        cards.append({
+            "id": raw_id,
+            "phrase": phrase,
+            "cue": cue,
+            "level": level,
+            "uses": uses,
+            "due": due,
+            "created_at": created_at,
+            "updated_at": updated_at,
+        })
+    return cards
+
+
+def _normalize_preferences(data):
+    source = data.get("preferences") if isinstance(data.get("preferences"), dict) else data
+    notes = _text(source.get("notes"), "notes", default="", limit=MAX_LONG_TEXT)
+    audio = _bool(source.get("audio"), "audio", default=True)
+    preview = _bool(source.get("preview"), "preview", default=False)
+    model = _text(source.get("model"), "model", default="", limit=MAX_ID)
+    return {"notes": notes, "audio": audio, "preview": preview, "model": model}
+
+
+def normalize_legacy(payload) -> dict:
+    """Convierte ``refire.studio.1`` en un estado válido para ``store.save_state``."""
+    data = _obj(payload, "la copia local")
+    current = _normalize_current(data.get("current"))
+    sessions_by_id = OrderedDict()
+    if current is not None:
+        sessions_by_id[current["id"]] = current
+    history = _normalize_history(
+        _list(data.get("history"), "history", default_empty=True), sessions_by_id
+    )
+    pending = _normalize_pending(
+        _list(data.get("pending"), "pending", default_empty=True), sessions_by_id
+    )
+    overlap = {review["id"] for review in history} & {review["id"] for review in pending}
+    if overlap:
+        raise InvalidImport("history y pending repiten el identificador %s." % sorted(overlap)[0])
+    cards = _normalize_cards(_list(data.get("cards"), "cards", default_empty=True))
+    preferences = _normalize_preferences(data)
+    sessions = [
+        session for session_id, session in sessions_by_id.items()
+        if current is None or session_id != current["id"]
+    ]
+    return {
+        "current": current,
+        "sessions": sessions,
+        "history": history,
+        "pending": pending,
+        "cards": cards,
+        "preferences": preferences,
+    }
+
+
+def _unwrap_import(body):
+    if not isinstance(body, dict):
+        raise InvalidImport("El cuerpo de la importación debe ser un objeto JSON.")
+    confirm = body.get("confirm") is True or body.get("merge") is True
+    if isinstance(body.get("legacy"), dict):
+        return body["legacy"], confirm
+    if isinstance(body.get("data"), dict) and set(body).issubset(
+        {"data", "confirm", "merge", "format"}
+    ):
+        return body["data"], confirm
+    data = {key: value for key, value in body.items()
+            if key not in ("confirm", "merge")} if ("confirm" in body or "merge" in body) else body
+    return data, confirm
+
+
+def _summary(state: dict) -> dict:
+    current = state.get("current")
+    pending = state.get("pending") or []
+    return {
+        "current": current["id"] if current else None,
+        "counts": {
+            "current": 1 if current else 0,
+            "history": len(state.get("history") or []),
+            "pending": len(pending),
+            "cards": len(state.get("cards") or []),
+        },
+        "ids": {
+            "sessions": [session["id"] for session in state.get("sessions") or []],
+            "history": [review["id"] for review in state.get("history") or []],
+            "pending": [review["id"] for review in pending],
+            "jobs": [review["job"]["id"] for review in pending if review.get("job")],
+            "cards": [card["id"] for card in state.get("cards") or []],
+        },
+        "cards": [
+            {"id": card["id"], "due": card["due"]} for card in state.get("cards") or []
+        ],
+    }
+
+
+def _existing_counts(store_obj) -> dict:
+    state = store_obj.load_state()
+    return {
+        "current": 1 if state.get("current") else 0,
+        "history": len(state.get("history") or []),
+        "pending": len(state.get("pending") or []),
+        "cards": len(state.get("cards") or []),
+    }
+
+
+def _strip_record(record: dict, ignore=()) -> dict:
+    return {
+        key: value for key, value in record.items()
+        if key not in ignore and key not in ("version", "created_at", "updated_at",
+                                             "started_at", "finished_at")
+    }
+
+
+def _turns_for_compare(turns):
+    return [
+        {
+            "author": turn.get("author"),
+            "content": turn.get("content"),
+            "model": turn.get("model"),
+            "ms": turn.get("ms"),
+        }
+        for turn in turns or []
+    ]
+
+
+def _requires_confirmation(store_obj, normalized: dict) -> bool:
+    """True si la copia local añade o pisa datos ajenos ya guardados."""
+    existing_sessions = {row["id"]: row for row in store_obj.list_sessions()}
+    existing_reviews = {row["id"]: row for row in store_obj.list_reviews()}
+    existing_jobs = {row["id"]: row for row in store_obj.list_jobs()}
+    existing_cards = {row["id"]: row for row in store_obj.list_cards()}
+    existing_prefs = store_obj.load_preferences()
+    if not (existing_sessions or existing_reviews or existing_jobs
+            or existing_cards or existing_prefs):
+        return False
+
+    incoming_sessions = {}
+    if normalized.get("current"):
+        incoming_sessions[normalized["current"]["id"]] = normalized["current"]
+    for session in normalized.get("sessions") or []:
+        incoming_sessions[session["id"]] = session
+    incoming_reviews = {
+        review["id"]: review for review in
+        (normalized.get("history") or []) + (normalized.get("pending") or [])
+    }
+    incoming_cards = {card["id"]: card for card in normalized.get("cards") or []}
+    incoming_jobs = {
+        review["job"]["id"]: review["job"]
+        for review in normalized.get("pending") or [] if review.get("job")
+    }
+
+    if (set(incoming_sessions) != set(existing_sessions)
+            or set(incoming_reviews) != set(existing_reviews)
+            or set(incoming_cards) != set(existing_cards)
+            or set(incoming_jobs) != set(existing_jobs)):
+        return True
+    if existing_prefs != normalized.get("preferences"):
+        return True
+
+    for session_id, incoming in incoming_sessions.items():
+        existing = existing_sessions[session_id]
+        incoming_meta = _strip_record(incoming, ignore=("turns", "lines"))
+        existing_meta = _strip_record(existing, ignore=("turns", "lines"))
+        if incoming_meta != existing_meta:
+            return True
+        if _turns_for_compare(incoming.get("turns")) != _turns_for_compare(existing.get("turns")):
+            return True
+    for review_id, incoming in incoming_reviews.items():
+        existing = existing_reviews[review_id]
+        incoming_meta = _strip_record(incoming, ignore=("job", "items", "dialogue"))
+        existing_meta = _strip_record(existing, ignore=("job", "items", "dialogue"))
+        if incoming_meta != existing_meta or incoming.get("items") != existing.get("items"):
+            return True
+        if incoming.get("job") is not None:
+            job = incoming["job"]
+            existing_job = existing_jobs.get(job["id"])
+            if existing_job is None:
+                return True
+            if _strip_record(job) != _strip_record(existing_job):
+                return True
+    for card_id, incoming in incoming_cards.items():
+        existing = existing_cards[card_id]
+        if _strip_record(incoming) != _strip_record(existing):
+            return True
+    return False
+
+
+def _expected_for_import(store_obj, normalized: dict) -> dict:
+    session_versions = {row["id"]: row["version"] for row in store_obj.list_sessions()}
+    review_versions = {row["id"]: row["version"] for row in store_obj.list_reviews()}
+    job_versions = {row["id"]: row["version"] for row in store_obj.list_jobs()}
+    card_versions = {row["id"]: row["version"] for row in store_obj.list_cards()}
+    expected = {"sessions": {}, "reviews": {}, "jobs": {}, "cards": {},
+                "preferences": store_obj.preferences_version()}
+    if normalized.get("current"):
+        session_id = normalized["current"]["id"]
+        expected["sessions"][session_id] = session_versions.get(session_id, 0)
+    for session in normalized.get("sessions") or []:
+        session_id = session["id"]
+        expected["sessions"][session_id] = session_versions.get(session_id, 0)
+    for review in (normalized.get("history") or []) + (normalized.get("pending") or []):
+        review_id = review["id"]
+        expected["reviews"][review_id] = review_versions.get(review_id, 0)
+        job = review.get("job")
+        if job:
+            expected["jobs"][job["id"]] = job_versions.get(job["id"], 0)
+    for card in normalized.get("cards") or []:
+        card_id = card["id"]
+        expected["cards"][card_id] = card_versions.get(card_id, 0)
+    return expected
+
+
+def import_legacy(store_obj, body, confirm=None) -> dict:
+    """Importa la copia local en una sola transacción, sin duplicar al reintentar."""
+    data, wrapped_confirm = _unwrap_import(body)
+    if confirm is None:
+        confirm = wrapped_confirm
+    normalized = normalize_legacy(data)
+    if not confirm and _requires_confirmation(store_obj, normalized):
+        raise ImportConfirmationRequired(
+            "Ya hay datos en el estudio; confirma que quieres combinarlos con la copia local.",
+            {"existing": _existing_counts(store_obj), "incoming": _summary(normalized)["counts"]},
+        )
+    expected = _expected_for_import(store_obj, normalized)
+    store_obj.save_state(normalized, expected_versions=expected)
+    fresh = state_payload(store_obj)
+    return {
+        "state": fresh["state"],
+        "versions": fresh["versions"],
+        "imported": _summary(normalized),
+        "status": "imported",
+    }
+
+
+# --- estado, validación de tipos y tamaños ---------------------------------
+
+
+def _validate_turn(turn, label):
+    _obj(turn, label, InvalidState)
+    author = turn.get("author")
+    if author not in ("assistant", "user"):
+        raise InvalidState("%s.author debe ser 'assistant' o 'user'." % label)
+    _text(turn.get("content", turn.get("text")), "%s.content" % label, exc=InvalidState)
+    if "model" in turn:
+        _opt_text(turn["model"], "%s.model" % label, limit=MAX_ID, exc=InvalidState)
+    if "ms" in turn and turn["ms"] is not None:
+        _int(turn["ms"], "%s.ms" % label, min_value=0, exc=InvalidState)
+    if "position" in turn and turn["position"] is not None:
+        _int(turn["position"], "%s.position" % label, min_value=0, exc=InvalidState)
+    for key in ("created_at",):
+        if key in turn and turn[key] is not None:
+            _int(turn[key], "%s.%s" % (label, key), min_value=0, exc=InvalidState)
+
+
+def _validate_session(session, label):
+    _obj(session, label, InvalidState)
+    for key in ("id", "title", "kind", "goal", "role", "target", "hint", "draft"):
+        if key == "id":
+            _identifier(session.get("id"), "%s.id" % label, exc=InvalidState)
+        else:
+            _text(session.get(key), "%s.%s" % (label, key), exc=InvalidState)
+    if "tutor" in session:
+        _bool(session["tutor"], "%s.tutor" % label, exc=InvalidState)
+    if "aids" in session and session["aids"] is not None:
+        _int(session["aids"], "%s.aids" % label, min_value=0, exc=InvalidState)
+    if "status" in session and session["status"] is not None:
+        if session["status"] not in SESSION_STATES:
+            raise InvalidState("%s.status no es válido." % label)
+    if "turns" in session:
+        turns = _list(session["turns"], "%s.turns" % label, limit=MAX_TURNS, exc=InvalidState)
+        for index, turn in enumerate(turns):
+            _validate_turn(turn, "%s.turns[%d]" % (label, index))
+    if "lines" in session:
+        lines = _list(session["lines"], "%s.lines" % label, limit=MAX_TURNS, exc=InvalidState)
+        for index, line in enumerate(lines):
+            _text(line, "%s.lines[%d]" % (label, index), exc=InvalidState)
+    for key in ("created_at", "updated_at"):
+        if key in session and session[key] is not None:
+            _int(session[key], "%s.%s" % (label, key), min_value=0, exc=InvalidState)
+
+
+def _validate_job(job, label):
+    _obj(job, label, InvalidState)
+    for key in ("id", "review_id", "session_id"):
+        _identifier(job.get(key), "%s.%s" % (label, key), exc=InvalidState)
+    _text(job.get("kind"), "%s.kind" % label, default="review", exc=InvalidState)
+    if job.get("state") is not None and job["state"] not in JOB_STATES:
+        raise InvalidState("%s.state no es válido." % label)
+    if job.get("attempt") is not None:
+        _int(job["attempt"], "%s.attempt" % label, min_value=1, exc=InvalidState)
+    for key in ("model", "error_code"):
+        if key in job:
+            _opt_text(job[key], "%s.%s" % (label, key), limit=MAX_ID if key == "model" else MAX_TEXT,
+                      exc=InvalidState)
+    if "error_detail" in job:
+        _opt_text(job["error_detail"], "%s.error_detail" % label, exc=InvalidState)
+    for key in ("created_at", "updated_at", "started_at", "finished_at"):
+        if key in job and job[key] is not None:
+            _int(job[key], "%s.%s" % (label, key), min_value=0, exc=InvalidState)
+
+
+def _validate_review(review, label):
+    _obj(review, label, InvalidState)
+    for key in ("id", "session_id"):
+        _identifier(review.get(key), "%s.%s" % (label, key), exc=InvalidState)
+    if review.get("status") is not None and review["status"] not in REVIEW_STATES:
+        raise InvalidState("%s.status no es válido." % label)
+    for key in ("goal", "kind", "title", "strength", "focus", "next"):
+        _text(review.get(key), "%s.%s" % (label, key), exc=InvalidState)
+    if "model" in review:
+        _opt_text(review["model"], "%s.model" % label, limit=MAX_ID, exc=InvalidState)
+    if "error_code" in review:
+        _opt_text(review["error_code"], "%s.error_code" % label, limit=MAX_ID, exc=InvalidState)
+    if "error_detail" in review:
+        _opt_text(review["error_detail"], "%s.error_detail" % label, exc=InvalidState)
+    for key in ("turns_count", "aids"):
+        if key in review and review[key] is not None:
+            _int(review[key], "%s.%s" % (label, key), min_value=0, exc=InvalidState)
+    if "turns" in review and isinstance(review["turns"], int):
+        _int(review["turns"], "%s.turns" % label, min_value=0, exc=InvalidState)
+    if "items" in review and review["items"] is not None:
+        _items(review["items"], "%s.items" % label, exc=InvalidState)
+    if "job" in review and review["job"] is not None:
+        _validate_job(review["job"], "%s.job" % label)
+    for key in ("created_at", "updated_at"):
+        if key in review and review[key] is not None:
+            _int(review[key], "%s.%s" % (label, key), min_value=0, exc=InvalidState)
+
+
+def _validate_card(card, label):
+    _obj(card, label, InvalidState)
+    if "id" in card:
+        _identifier(card.get("id"), "%s.id" % label, exc=InvalidState)
+    _text(card.get("phrase"), "%s.phrase" % label, limit=500, required=True, exc=InvalidState)
+    _text(card.get("cue"), "%s.cue" % label, limit=2000, exc=InvalidState)
+    for key in ("level", "uses", "due", "created_at", "updated_at"):
+        if key in card and card[key] is not None:
+            _int(card[key], "%s.%s" % (label, key), min_value=0, exc=InvalidState)
+
+
+def validate_state(state):
+    _obj(state, "state", InvalidState)
+    allowed = {"current", "sessions", "history", "pending", "cards", "jobs", "preferences"}
+    unknown = set(state) - allowed
+    if unknown:
+        raise InvalidState("Claves no válidas en state: %s." % ", ".join(sorted(unknown)))
+    if state.get("current") is not None:
+        _validate_session(state["current"], "state.current")
+    for key in ("sessions", "history", "pending", "cards", "jobs"):
+        if key not in state or state[key] is None:
+            continue
+        rows = _list(state[key], "state.%s" % key, exc=InvalidState)
+        for index, row in enumerate(rows):
+            label = "state.%s[%d]" % (key, index)
+            if key == "sessions":
+                _validate_session(row, label)
+            elif key in ("history", "pending"):
+                _validate_review(row, label)
+            elif key == "cards":
+                _validate_card(row, label)
+            else:
+                _validate_job(row, label)
+    if state.get("preferences") is not None:
+        prefs = _obj(state["preferences"], "state.preferences", InvalidState)
+        if isinstance(prefs.get("notes"), str):
+            _text(prefs["notes"], "preferences.notes", limit=MAX_LONG_TEXT, exc=InvalidState)
+        elif "notes" in prefs and prefs["notes"] is not None:
+            raise InvalidState("preferences.notes debe ser texto.")
+        for key in ("audio", "preview"):
+            if key in prefs and prefs[key] is not None:
+                _bool(prefs[key], "preferences.%s" % key, exc=InvalidState)
+        if "model" in prefs and prefs["model"] is not None:
+            _text(prefs["model"], "preferences.model", limit=MAX_ID, exc=InvalidState)
+        try:
+            encoded = json.dumps(prefs, ensure_ascii=False)
+        except (TypeError, ValueError) as error:
+            raise InvalidState("preferences no es JSON válido.") from error
+        if len(encoded) > MAX_PREFS_JSON:
+            raise InvalidState("preferences supera el límite de tamaño.")
+
+
+def validate_expected_versions(expected):
+    if expected is None:
+        return
+    _obj(expected, "expected_versions", InvalidState)
+    for key, value in expected.items():
+        if key == "preferences":
+            if value is not None:
+                _int(value, "expected_versions.preferences", min_value=0, exc=InvalidState)
+            continue
+        if key not in ("sessions", "reviews", "jobs", "cards"):
+            raise InvalidState("Categoría no válida en expected_versions: %s." % key)
+        if value is None:
+            continue
+        mapping = _obj(value, "expected_versions.%s" % key, InvalidState)
+        for entity_id, version in mapping.items():
+            _identifier(entity_id, "expected_versions.%s" % key, exc=InvalidState)
+            _int(version, "expected_versions.%s.%s" % (key, entity_id),
+                 min_value=0, exc=InvalidState)
+
+
+def state_payload(store_obj) -> dict:
+    state = store_obj.load_state()
+    versions = {
+        "sessions": {row["id"]: row["version"] for row in store_obj.list_sessions()},
+        "reviews": {row["id"]: row["version"] for row in store_obj.list_reviews()},
+        "jobs": {row["id"]: row["version"] for row in store_obj.list_jobs()},
+        "cards": {row["id"]: row["version"] for row in store_obj.list_cards()},
+        "preferences": store_obj.preferences_version(),
+    }
+    return {"state": state, "versions": versions}
+
+
+def save_state(store_obj, body) -> dict:
+    if not isinstance(body, dict):
+        raise InvalidState("El cuerpo debe ser un objeto JSON.")
+    if "state" in body:
+        state = body.get("state")
+        expected = body.get("expected_versions", body.get("expected"))
+    else:
+        state = body
+        expected = None
+    validate_state(state)
+    validate_expected_versions(expected)
+    store_obj.save_state(state, expected_versions=expected)
+    return state_payload(store_obj)
+
+
+def clear_studio(store_obj) -> dict:
+    store_obj.clear_state()
+    return state_payload(store_obj)
+
+
+def delete_record(store_obj, data) -> dict:
+    data = _obj(data, "delete", InvalidState)
+    entity = data.get("entity")
+    if entity not in ENTITY_TYPES:
+        raise InvalidState("entity debe ser session, card, review o job.")
+    entity_id = _identifier(data.get("id"), "id", exc=InvalidState)
+    if entity_id is None:
+        raise InvalidState("Falta el id que se quiere borrar.")
+    expected = data.get("expected_version")
+    if expected is not None:
+        expected = _int(expected, "expected_version", min_value=0, exc=InvalidState)
+    getters = {
+        "session": store_obj.get_session,
+        "card": store_obj.get_card,
+        "review": store_obj.get_review,
+        "job": store_obj.get_job,
+    }
+    deleters = {
+        "session": store_obj.delete_session,
+        "card": store_obj.delete_card,
+        "review": store_obj.delete_review,
+        "job": store_obj.delete_job,
+    }
+    current = getters[entity](entity_id)
+    if current is None:
+        raise NotFound("no existe %s %s" % (entity, entity_id))
+    if expected is not None and current.get("version") != expected:
+        raise store.VersionConflict(entity, entity_id, expected, current.get("version"))
+    deleted = deleters[entity](entity_id)
+    if not deleted:
+        raise NotFound("no existe %s %s" % (entity, entity_id))
+    return {"deleted": True, "entity": entity, "id": entity_id}
+
+
+# --- exportación ------------------------------------------------------------
+
+
+def _legacy_current(session: dict) -> dict:
+    metrics = {}
+    for index, turn in enumerate(session.get("turns") or []):
+        if turn.get("model") is not None or turn.get("ms") is not None:
+            metrics[str(index)] = {"model": turn.get("model"), "ms": turn.get("ms")}
+    return {
+        "id": session["id"],
+        "session": session["id"],
+        "title": session.get("title", ""),
+        "kind": session.get("kind", ""),
+        "goal": session.get("goal", ""),
+        "role": session.get("role", ""),
+        "tutor": bool(session.get("tutor")),
+        "target": session.get("target", ""),
+        "hint": session.get("hint", ""),
+        "draft": session.get("draft", ""),
+        "aids": session.get("aids", 0),
+        "lines": [turn["content"] for turn in session.get("turns") or []],
+        "metrics": metrics,
+        "created_at": session.get("created_at"),
+        "updated_at": session.get("updated_at"),
+    }
+
+
+def _legacy_review(review: dict) -> dict:
+    return {
+        "id": review["id"],
+        "review_id": review["id"],
+        "session": review["session_id"],
+        "time": review.get("updated_at", review.get("created_at")),
+        "created_at": review.get("created_at"),
+        "updated_at": review.get("updated_at"),
+        "turns": review.get("turns_count", 0),
+        "aids": review.get("aids", 0),
+        "title": review.get("title", ""),
+        "kind": review.get("kind", ""),
+        "goal": review.get("goal", ""),
+        "model": review.get("model"),
+        "strength": review.get("strength", ""),
+        "focus": review.get("focus", ""),
+        "next": review.get("next", ""),
+        "items": review.get("items", []),
+        "dialogue": review.get("dialogue", []),
+    }
+
+
+def _legacy_pending(review: dict) -> dict:
+    job = review.get("job") or {}
+    return {
+        "id": job.get("id", review["id"]),
+        "review_id": review["id"],
+        "session": review["session_id"],
+        "model": job.get("model", review.get("model")),
+        "goal": review.get("goal", ""),
+        "dialogue": review.get("dialogue", []),
+        "kind": review.get("kind", ""),
+        "time": review.get("created_at"),
+        "created_at": review.get("created_at"),
+        "updated_at": review.get("updated_at"),
+        "turns": review.get("turns_count", 0),
+        "aids": review.get("aids", 0),
+        "title": review.get("title", ""),
+        "error": review.get("error_detail"),
+        "error_code": review.get("error_code"),
+        "state": job.get("state", "queued"),
+        "attempt": job.get("attempt", 1),
+        "started_at": job.get("started_at"),
+        "finished_at": job.get("finished_at"),
+    }
+
+
+def _legacy_card(card: dict) -> dict:
+    return {
+        "id": card["id"],
+        "phrase": card.get("phrase", ""),
+        "cue": card.get("cue", ""),
+        "level": card.get("level", 0),
+        "uses": card.get("uses", 0),
+        "due": card.get("due"),
+        "created_at": card.get("created_at"),
+        "updated_at": card.get("updated_at"),
+    }
+
+
+def export_document(store_obj) -> dict:
+    """Documento JSON exportable y reimportable con la misma forma que la copia local."""
+    state = store_obj.load_state()
+    prefs = state.get("preferences") or {}
+    return {
+        "format": "refire.studio.export",
+        "format_version": 1,
+        "exported_at": _now_ms(),
+        "notes": prefs.get("notes", "") if isinstance(prefs.get("notes"), str) else "",
+        "audio": bool(prefs.get("audio", True)),
+        "preview": bool(prefs.get("preview", False)),
+        "model": prefs.get("model", "") if isinstance(prefs.get("model"), str) else "",
+        "current": _legacy_current(state["current"]) if state.get("current") else None,
+        "history": [_legacy_review(review) for review in state.get("history") or []],
+        "pending": [_legacy_pending(review) for review in state.get("pending") or []],
+        "cards": [_legacy_card(card) for card in state.get("cards") or []],
+    }

@@ -6,35 +6,681 @@ const button = (label, action, id = '', primary = false) =>
   `<button data-action="${action}" data-id="${id}" class="${primary ? 'primary' : ''}">${label}</button>`;
 const tag = text => `<span class="tag">${esc(text)}</span>`;
 const storeKey = 'refire.studio.1';
-const db = JSON.parse(localStorage.getItem(storeKey) || 'null') ||
-  {notes:'', history:[], cards:[], audio:true, preview:false, current:null};
-db.pending ??= [];
-if (db.current) db.current.session ??= jobId();
-for (const job of db.pending) job.session ??= job.id;
+const markerKey = 'refire.studio.migration.1';
+let db = {notes:'', history:[], cards:[], audio:true, preview:false, current:null, pending:[]};
+let versions = {sessions:{}, reviews:{}, jobs:{}, cards:{}, preferences:0};
+let serverState = null;
 let connection;
+let migration = null;
+let corruptWarning = '';
+let bootFailure = '';
+let conflict = null;
+let pendingRetry = null;
+let booted = false;
+let saveChain = Promise.resolve();
 const day = 86400000;
 const due = () => db.cards.filter(c => c.due <= Date.now()).sort((a,b) => a.due-b.due);
 const when = t => new Date(t).toLocaleDateString('es-ES',{day:'numeric',month:'short',year:'numeric'});
 let catalog = [], offset = 0, filter = '', busy = false, recorder, timer, player, playback = 0;
+let draftTimer = null;
+const watched = new Set();
 const route = () => location.hash.slice(1) || 'home';
 function notice(text = '') {
   $('status').hidden = !text;
   $('status').textContent = text;
 }
-function save() {
-  try { localStorage.setItem(storeKey, JSON.stringify(db)); }
-  catch { notice('Sin espacio local. Exporta tus datos desde Preferencias antes de cerrar.'); }
+function digestText(text) {
+  let a = 0x811c9dc5, b = 0x9e3779b9;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    a = Math.imul(a ^ code, 16777619);
+    b = Math.imul(b + code + (b << 6) + (b >>> 2), 2246822519);
+  }
+  return (a >>> 0).toString(16).padStart(8, '0') + (b >>> 0).toString(16).padStart(8, '0');
 }
-async function request(action, data) {
+function readLegacy() {
+  let raw;
+  try { raw = localStorage.getItem(storeKey); } catch { return null; }
+  if (raw === null || raw === '') return null;
+  const digest = digestText(raw);
+  try {
+    const data = JSON.parse(raw);
+    if (data === null) return null;
+    if (typeof data !== 'object' || Array.isArray(data)) throw Error('La copia local no es un objeto JSON.');
+    return {raw, data, digest};
+  } catch (error) {
+    return {raw, digest, error: error.message || String(error)};
+  }
+}
+function readMarker() {
+  try {
+    const raw = localStorage.getItem(markerKey);
+    return raw ? JSON.parse(raw) : null;
+  } catch { return null; }
+}
+function writeMarker(value) {
+  try { localStorage.setItem(markerKey, JSON.stringify(value)); } catch { /* sin cuota */ }
+}
+function inventory(data) {
+  const ok = data && typeof data === 'object' && !Array.isArray(data);
+  const notes = ok && typeof data.notes === 'string' ? data.notes : '';
+  const arr = value => ok && Array.isArray(value) ? value.length : 0;
+  return {
+    current: ok && data.current ? 1 : 0,
+    history: arr(data?.history),
+    pending: arr(data?.pending),
+    cards: arr(data?.cards),
+    notes: notes.length ? `${notes.length} caracteres` : 'vacías',
+    audio: ok && typeof data.audio === 'boolean' ? data.audio : true,
+    preview: ok && typeof data.preview === 'boolean' ? data.preview : false,
+    model: ok && typeof data.model === 'string' ? data.model : ''
+  };
+}
+function isEmptyState(state) {
+  if (!state) return true;
+  return !state.current && !(state.history?.length) && !(state.pending?.length)
+    && !(state.cards?.length) && !Object.keys(state.preferences || {}).length;
+}
+async function fetchJson(url, options = {}) {
+  let response;
+  try {
+    const requestOptions = {...options, headers:{'X-Refire':'studio', ...(options.headers || {})}};
+    if (globalThis.AbortSignal?.timeout) requestOptions.signal = AbortSignal.timeout(30000);
+    response = await fetch(url, requestOptions);
+  } catch (cause) {
+    const error = Error('No se pudo conectar con el servidor. Tu copia local se conserva.');
+    error.network = true;
+    error.cause = cause;
+    throw error;
+  }
+  let payload = null;
+  try { payload = await response.json(); } catch { /* cuerpo vacío o inválido */ }
+  if (!response.ok) {
+    const error = Error(payload?.detail || `No se pudo completar la petición (${response.status}).`);
+    error.code = payload?.error;
+    error.status = response.status;
+    error.payload = payload;
+    throw error;
+  }
+  if (payload && payload.ok === false) {
+    const error = Error(payload.detail || 'La petición no se completó.');
+    error.code = payload.error;
+    error.payload = payload;
+    throw error;
+  }
+  return payload;
+}
+async function getServerState() {
+  return fetchJson('/api/studio/state');
+}
+function enqueue(task) {
+  const run = saveChain.then(task, task);
+  saveChain = run.catch(() => {});
+  return run;
+}
+function cancelDraftSave() {
+  if (draftTimer) clearTimeout(draftTimer);
+  draftTimer = null;
+}
+function sessionTurnsState(s) {
+  const lines = s.lines || [];
+  const base = s.createdAt || Date.now();
+  return lines.map((content, index) => {
+    const metric = s.metrics?.[index] || {};
+    const meta = s.turnMeta?.[index] || {};
+    const model = metric.model ?? meta.model ?? null;
+    const ms = metric.ms ?? meta.ms ?? null;
+    const created = Number.isFinite(meta.created_at) ? meta.created_at : base;
+    return {author:index % 2 ? 'user' : 'assistant', content, model, ms, created_at:created};
+  });
+}
+function toSessionState(s, status = 'open') {
+  return {
+    id: s.session || s.id, title: s.title || '', kind: s.kind || '', goal: s.goal || '',
+    role: s.role || '', tutor: !!s.tutor, target: s.target || '', hint: s.hint || '',
+    draft: s.draft || '', aids: Number.isFinite(s.aids) ? s.aids : 0, status,
+    created_at: s.createdAt || Date.now(), updated_at: s.updatedAt || Date.now(),
+    turns: sessionTurnsState(s)
+  };
+}
+function toJobState(job, overrides = {}) {
+  const now = Date.now();
+  const state = overrides.state || job.state || (job.error ? 'failed' : 'queued');
+  const errorDetail = overrides.error_detail !== undefined ? overrides.error_detail
+    : (job.error ?? null);
+  const errorCode = overrides.error_code !== undefined ? overrides.error_code
+    : (errorDetail ? (job.error_code || 'review_failed') : null);
+  const out = {
+    id: job.id, review_id: job.reviewId || job.id, session_id: job.session,
+    attempt: job.attempt || 1, kind: 'review', state, model: job.model || null,
+    error_code: errorCode, error_detail: errorDetail,
+    created_at: job.jobCreatedAt || job.createdAt || job.time || now, updated_at: now
+  };
+  const started = overrides.started_at !== undefined ? overrides.started_at : job.started_at;
+  const finished = overrides.finished_at !== undefined ? overrides.finished_at : job.finished_at;
+  if (started != null) out.started_at = started;
+  if (finished != null) out.finished_at = finished;
+  return out;
+}
+function toReviewState(job, status, extra = {}) {
+  const now = Date.now();
+  const errorDetail = extra.error_detail !== undefined ? extra.error_detail : (job.error ?? null);
+  const errorCode = extra.error_code !== undefined ? extra.error_code
+    : (errorDetail ? (job.error_code || 'review_failed') : null);
+  const review = {
+    id: job.reviewId || job.id, session_id: job.session, status,
+    goal: job.goal || '', kind: job.kind || '', title: job.title || '',
+    model: extra.model ?? job.model ?? null, turns_count: job.turns || 0,
+    aids: job.aids || 0, strength: extra.strength ?? job.strength ?? '',
+    focus: extra.focus ?? job.focus ?? '', next: extra.next ?? job.next ?? '',
+    items: extra.items ?? job.items ?? [],
+    error_code: status === 'failed' ? errorCode : null,
+    error_detail: status === 'failed' ? errorDetail : null,
+    created_at: job.createdAt || job.time || now, updated_at: now,
+    job: toJobState(job, extra.job || {})
+  };
+  return review;
+}
+function toCardState(card) {
+  return {
+    id: card.id, phrase: card.phrase, cue: card.cue || '', level: card.level || 0,
+    uses: card.uses || 0, due: card.due, created_at: card.createdAt || card.due || Date.now(),
+    updated_at: Date.now()
+  };
+}
+function toPreferencesState() {
+  return {notes: db.notes || '', audio: !!db.audio, preview: !!db.preview,
+    model: db.model || ''};
+}
+function expectedFor(state) {
+  const expected = {sessions:{}, reviews:{}, jobs:{}, cards:{}};
+  const session = id => {
+    if (id != null) expected.sessions[id] = versions.sessions?.[id] ?? 0;
+  };
+  if (state.current) session(state.current.id);
+  for (const row of state.sessions || []) session(row.id);
+  for (const review of [...(state.history || []), ...(state.pending || [])]) {
+    if (review.id != null) expected.reviews[review.id] = versions.reviews?.[review.id] ?? 0;
+    if (review.job?.id != null) expected.jobs[review.job.id] = versions.jobs?.[review.job.id] ?? 0;
+  }
+  for (const job of state.jobs || []) {
+    if (job.id != null) expected.jobs[job.id] = versions.jobs?.[job.id] ?? 0;
+  }
+  for (const card of state.cards || []) {
+    if (card.id != null) expected.cards[card.id] = versions.cards?.[card.id] ?? 0;
+  }
+  if (Object.hasOwn(state, 'preferences')) expected.preferences = versions.preferences ?? 0;
+  return expected;
+}
+function updateLocalVersions() {
+  if (db.current) db.current.version = versions.sessions?.[db.current.id] ?? db.current.version;
+  for (const review of db.history) review.version = versions.reviews?.[review.reviewId || review.id] ?? review.version;
+  for (const job of db.pending) {
+    job.version = versions.reviews?.[job.reviewId] ?? job.version;
+    job.jobVersion = versions.jobs?.[job.id] ?? job.jobVersion;
+  }
+  for (const card of db.cards) card.version = versions.cards?.[card.id] ?? card.version;
+}
+function ensureModel() {
+  if (!connection) return;
+  if (!Object.hasOwn(connection.models || {}, db.model)) db.model = connection.default;
+}
+function applyServer(payload) {
+  serverState = payload.state || {};
+  versions = payload.versions || {sessions:{}, reviews:{}, jobs:{}, cards:{}, preferences:0};
+  const state = serverState;
+  const prefs = state.preferences || {};
+  const previousModel = db.model;
+  db = {
+    notes: typeof prefs.notes === 'string' ? prefs.notes : '',
+    audio: typeof prefs.audio === 'boolean' ? prefs.audio : true,
+    preview: typeof prefs.preview === 'boolean' ? prefs.preview : false,
+    model: typeof prefs.model === 'string' && prefs.model ? prefs.model : (previousModel || ''),
+    current: state.current ? sessionToLocal(state.current) : null,
+    history: (state.history || []).map(reviewToLocal),
+    pending: (state.pending || []).map(pendingToLocal),
+    cards: (state.cards || []).map(cardToLocal),
+    unread: false
+  };
+  ensureModel();
+}
+function sessionToLocal(session) {
+  const lines = [], metrics = {}, turnMeta = [];
+  for (const [index, turn] of (session.turns || []).entries()) {
+    lines.push(turn.content);
+    if (turn.model != null || turn.ms != null) metrics[index] = {model:turn.model ?? null, ms:turn.ms ?? null};
+    turnMeta.push({created_at:turn.created_at, model:turn.model ?? null, ms:turn.ms ?? null});
+  }
+  return {
+    id: session.id, session: session.id, title: session.title || '', kind: session.kind || '',
+    goal: session.goal || '', role: session.role || '', tutor: !!session.tutor,
+    target: session.target || '', hint: session.hint || '', draft: session.draft || '',
+    aids: session.aids || 0, lines, metrics, turnMeta, createdAt: session.created_at,
+    updatedAt: session.updated_at, version: session.version
+  };
+}
+function reviewToLocal(review) {
+  return {
+    id: review.id, reviewId: review.id, session: review.session_id,
+    time: review.updated_at ?? review.created_at, createdAt: review.created_at,
+    updatedAt: review.updated_at, version: review.version, turns: review.turns_count || 0,
+    aids: review.aids || 0, title: review.title || '', model: review.model ?? null,
+    strength: review.strength || '', focus: review.focus || '', next: review.next || '',
+    items: Array.isArray(review.items) ? review.items : [],
+    dialogue: Array.isArray(review.dialogue) ? review.dialogue : [],
+    kind: review.kind || '', goal: review.goal || '', error: review.error_detail || null,
+    error_code: review.error_code || null, job: review.job || null
+  };
+}
+function pendingToLocal(review) {
+  const job = review.job || {};
+  return {
+    id: job.id || review.id, reviewId: review.id, session: review.session_id,
+    model: job.model ?? review.model ?? null, goal: review.goal || '',
+    dialogue: Array.isArray(review.dialogue) ? review.dialogue : [],
+    kind: review.kind || '', time: review.updated_at ?? review.created_at,
+    createdAt: review.created_at, updatedAt: review.updated_at,
+    turns: review.turns_count || 0, aids: review.aids || 0, title: review.title || '',
+    error: review.error_detail || (review.status === 'failed' ? (review.error_code || 'La revisión falló.') : null),
+    error_code: review.error_code || null,
+    state: job.state || (review.status === 'failed' ? 'failed' : 'queued'),
+    attempt: job.attempt || 1, jobCreatedAt: job.created_at || review.created_at,
+    started_at: job.started_at ?? null, finished_at: job.finished_at ?? null,
+    version: review.version, jobVersion: job.version, accepted:false
+  };
+}
+function cardToLocal(card) {
+  return {
+    id: card.id, phrase: card.phrase || '', cue: card.cue || '', level: card.level || 0,
+    uses: card.uses || 0, due: card.due, createdAt: card.created_at,
+    updatedAt: card.updated_at, version: card.version
+  };
+}
+
+async function sendState(state, opts = {}) {
+  const attempt = async () => {
+    let response;
+    try {
+      const options = {
+        method:'POST', headers:{'X-Refire':'studio','Content-Type':'application/json'},
+        body:JSON.stringify({state, expected_versions: expectedFor(state)})
+      };
+      if (globalThis.AbortSignal?.timeout) options.signal = AbortSignal.timeout(30000);
+      response = await fetch('/api/studio/state', options);
+    } catch (cause) {
+      const error = Error('No se pudo conectar con el servidor. Conservamos tu copia local y el borrador.');
+      error.network = true;
+      error.cause = cause;
+      throw error;
+    }
+    let payload = null;
+    try { payload = await response.json(); } catch { /* sin JSON */ }
+    if (!response.ok) {
+      const error = Error(payload?.detail || `No se pudo guardar (${response.status}).`);
+      error.code = payload?.error;
+      error.status = response.status;
+      error.payload = payload;
+      throw error;
+    }
+    if (!payload || payload.ok !== true) {
+      const error = Error('Respuesta inesperada al guardar en el servidor.');
+      error.status = response.status;
+      throw error;
+    }
+    versions = payload.versions || versions;
+    serverState = payload.state || serverState;
+    return payload;
+  };
+  try {
+    const result = await enqueue(attempt);
+    conflict = null;
+    pendingRetry = null;
+    if (opts.onSuccess) opts.onSuccess(result);
+    updateLocalVersions();
+    renderRecovery();
+    return result;
+  } catch (error) {
+    if (error.network) {
+      pendingRetry = {state, opts, message:error.message};
+      renderRecovery();
+    } else if (error.code === 'version_conflict') {
+      conflict = {message:error.message, state, opts, sessionId:db.current?.id, draft:db.current?.draft || ''};
+      renderRecovery();
+    }
+    throw error;
+  }
+}
+async function deleteEntity(entity, id, expected, opts = {}) {
+  const attempt = async () => {
+    let response;
+    try {
+      const options = {
+        method:'POST', headers:{'X-Refire':'studio','Content-Type':'application/json'},
+        body:JSON.stringify({entity, id, expected_version:expected})
+      };
+      if (globalThis.AbortSignal?.timeout) options.signal = AbortSignal.timeout(30000);
+      response = await fetch('/api/studio/delete', options);
+    } catch (cause) {
+      const error = Error('No se pudo conectar con el servidor. Conservamos tu copia local.');
+      error.network = true;
+      error.cause = cause;
+      throw error;
+    }
+    let payload = null;
+    try { payload = await response.json(); } catch { /* sin JSON */ }
+    if (!response.ok) {
+      const error = Error(payload?.detail || `No se pudo borrar (${response.status}).`);
+      error.code = payload?.error;
+      error.status = response.status;
+      error.payload = payload;
+      throw error;
+    }
+    return payload;
+  };
+  try {
+    const result = await enqueue(attempt);
+    conflict = null;
+    pendingRetry = null;
+    if (opts.onSuccess) opts.onSuccess(result);
+    renderRecovery();
+    return result;
+  } catch (error) {
+    if (error.network) {
+      pendingRetry = {task:attempt, opts, message:error.message};
+      renderRecovery();
+    } else if (error.code === 'version_conflict') {
+      conflict = {message:error.message, state:null, opts:null, sessionId:db.current?.id,
+        draft:db.current?.draft || ''};
+      renderRecovery();
+    }
+    throw error;
+  }
+}
+async function retryFailedSave() {
+  const failed = pendingRetry;
+  if (!failed) return;
+  pendingRetry = null;
+  renderRecovery();
+  try {
+    if (failed.state) {
+      await sendState(failed.state, failed.opts || {});
+    } else if (failed.task) {
+      const result = await enqueue(failed.task);
+      conflict = null;
+      renderRecovery();
+      if (failed.opts?.onSuccess) failed.opts.onSuccess(result);
+    }
+    render();
+  } catch (error) {
+    throw error;
+  }
+}
+async function resolveConflictWithMine() {
+  const pending = conflict;
+  if (!pending) return;
+  const fresh = await getServerState();
+  versions = fresh.versions || versions;
+  serverState = fresh.state || serverState;
+  conflict = null;
+  renderRecovery();
+  if (pending.state) {
+    if (pending.state.current && db.current
+        && pending.state.current.id === (db.current.session || db.current.id)) {
+      pending.state.current = toSessionState(db.current, pending.state.current.status || 'open');
+    }
+    await sendState(pending.state, pending.opts || {});
+  } else {
+    const freshAfter = await getServerState();
+    applyServer(freshAfter);
+    render();
+  }
+  notice('Guardado con tu versión.');
+}
+async function resolveConflictWithServer() {
+  const pending = conflict;
+  conflict = null;
+  pendingRetry = null;
+  renderRecovery();
+  const fresh = await getServerState();
+  const draft = pending?.draft || '';
+  const sessionId = pending?.sessionId;
+  applyServer(fresh);
+  if (draft && sessionId && db.current && db.current.id === sessionId) {
+    db.current.draft = draft;
+  }
+  render();
+  notice('Datos recargados del servidor.');
+}
+function renderRecovery() {
+  const el = $('recovery');
+  if (!el) return;
+  if (conflict) {
+    el.hidden = false;
+    el.innerHTML = `<div class="card" role="alert"><b>Conflicto de guardado.</b> ${esc(conflict.message)}
+      <p>Otra pestaña guardó cambios mientras editabas. Elige cómo continuar; tu borrador no se borra mientras decides.</p>
+      ${conflict.draft ? `<label for="conflict-draft">Tu borrador se conserva</label><textarea id="conflict-draft" rows="2" readonly>${esc(conflict.draft)}</textarea>` : ''}
+      <div class="actions">${button('Reintentar con mi versión','conflict-retry','',true)}
+      ${button('Cargar la versión del servidor','conflict-server')}
+      ${button('Exportar mis datos','export-server')}</div></div>`;
+    return;
+  }
+  if (pendingRetry) {
+    el.hidden = false;
+    el.innerHTML = `<div class="card" role="alert"><b>No se pudo guardar.</b> ${esc(pendingRetry.message || 'Sin conexión con el servidor. Conservamos tu copia local y el borrador.')}
+      <div class="actions">${button('Reintentar guardado','retry-save','',true)}
+      ${button('Exportar mis datos','export-server')}</div></div>`;
+    return;
+  }
+  if (corruptWarning && booted && !(migration && !migration.dismissed)) {
+    el.hidden = false;
+    el.innerHTML = `<div class="card" role="alert"><b>Copia local dañada.</b> No se ha importado ni borrado: ${esc(corruptWarning)}
+      <div class="actions">${button('Exportar copia dañada','export-legacy')}</div></div>`;
+    return;
+  }
+  el.hidden = true;
+  el.innerHTML = '';
+}
+function migrationView() {
+  if (migration.corrupt) {
+    return `<div class="narrow"><h1>No se pudo leer la copia local</h1>
+      <div class="card"><p>La copia guardada en <code>${esc(storeKey)}</code> no es JSON válido. No se ha importado ni borrado.</p>
+      <p class="sub">${esc(migration.legacy.error || 'JSON dañado')}</p>
+      <div class="actions">${button('Exportar copia dañada','export-legacy','',true)}
+      ${button('Reintentar','retry-boot')}${button('Continuar sin importarla','dismiss-migration')}</div></div></div>`;
+  }
+  const inv = migration.inventory;
+  return `<div class="narrow"><h1>Importar el historial de este navegador</h1>
+    <div class="card"><p>Esta copia de <code>${esc(storeKey)}</code> todavía no se ha importado.
+    ${migration.serverEmpty ? '' : 'Ya hay datos guardados en el servidor: confirma antes de combinarlos.'}</p>
+    <ul>
+      <li>Conversación en curso: <b>${inv.current}</b></li>
+      <li>Revisiones en el historial: <b>${inv.history}</b></li>
+      <li>Revisiones pendientes: <b>${inv.pending}</b></li>
+      <li>Expresiones guardadas: <b>${inv.cards}</b></li>
+      <li>Notas: <b>${esc(inv.notes)}</b></li>
+      <li>Leer respuestas en voz alta: <b>${inv.audio ? 'sí' : 'no'}</b></li>
+      <li>Revisar la transcripción: <b>${inv.preview ? 'sí' : 'no'}</b></li>
+      <li>Modelo: <b>${esc(inv.model || 'predeterminado')}</b></li>
+    </ul>
+    <p class="sub">La copia original se conserva en este navegador y no se reimportará en cada arranque.</p>
+    <div class="actions">${button(migration.serverEmpty ? 'Importar historial' : 'Importar y combinar','import-legacy','',true)}
+    ${button('Exportar copia local','export-legacy')}
+    ${button('Continuar sin importar','dismiss-migration')}</div></div></div>`;
+}
+function verifyImported(payload, fresh, legacy, wasEmpty) {
+  const imported = payload.imported;
+  if (!imported || !imported.counts || !imported.ids) return false;
+  const inv = inventory(legacy.data);
+  const counts = imported.counts;
+  if (counts.current !== inv.current || counts.history !== inv.history
+      || counts.pending !== inv.pending || counts.cards !== inv.cards) return false;
+  if ((imported.cards || []).length !== inv.cards) return false;
+  const state = fresh.state || {};
+  const history = state.history || [], pending = state.pending || [], cards = state.cards || [];
+  const historyIds = new Set(history.map(row => row.id));
+  const pendingIds = new Set(pending.map(row => row.id));
+  const jobIds = new Set(pending.map(row => row.job?.id).filter(Boolean));
+  const cardMap = new Map(cards.map(row => [row.id, row]));
+  if (historyIds.size !== history.length || pendingIds.size !== pending.length
+      || cardMap.size !== cards.length) return false;
+  for (const id of imported.ids.history || []) if (!historyIds.has(id)) return false;
+  for (const id of imported.ids.pending || []) if (!pendingIds.has(id)) return false;
+  for (const id of imported.ids.jobs || []) if (!jobIds.has(id)) return false;
+  for (const id of imported.ids.cards || []) if (!cardMap.has(id)) return false;
+  if (imported.current && (!state.current || state.current.id !== imported.current)) return false;
+  for (const card of imported.cards || []) {
+    const stored = cardMap.get(card.id);
+    if (!stored || stored.due !== card.due) return false;
+  }
+  if (wasEmpty) {
+    if (history.length !== inv.history || pending.length !== inv.pending
+        || cards.length !== inv.cards || (state.current ? 1 : 0) !== inv.current) return false;
+  }
+  const data = legacy.data || {};
+  if (Array.isArray(data.history)) {
+    for (const row of data.history) {
+      if (row && typeof row.id === 'string' && row.id && !historyIds.has(row.id)) return false;
+    }
+  }
+  if (Array.isArray(data.pending)) {
+    for (const row of data.pending) {
+      if (!row) continue;
+      if (typeof row.review_id === 'string' && row.review_id && !pendingIds.has(row.review_id)) return false;
+      if (typeof row.id === 'string' && row.id && !pendingIds.has(row.id) && !jobIds.has(row.id)) return false;
+    }
+  }
+  if (Array.isArray(data.cards)) {
+    for (const row of data.cards) {
+      if (row && typeof row.id === 'string' && row.id && !cardMap.has(row.id)) return false;
+    }
+  }
+  if (data.current && typeof data.current.session === 'string' && data.current.session) {
+    if (!state.current || state.current.id !== data.current.session) return false;
+  }
+  return true;
+}
+async function importLegacy() {
+  const gate = migration;
+  if (!gate || gate.corrupt) throw Error('La copia local no se puede importar.');
+  let confirmMerge = !gate.serverEmpty;
+  if (confirmMerge && !confirm('Ya hay datos guardados en el estudio. ¿Quieres combinar la copia local con ellos?')) {
+    throw Error('Importación cancelada.');
+  }
+  let payload = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let response;
+    try {
+      const options = {
+        method:'POST', headers:{'X-Refire':'studio','Content-Type':'application/json'},
+        body:JSON.stringify({legacy:gate.legacy.data, confirm:confirmMerge})
+      };
+      if (globalThis.AbortSignal?.timeout) options.signal = AbortSignal.timeout(30000);
+      response = await fetch('/api/studio/import', options);
+    } catch (cause) {
+      throw Error('No se pudo conectar con el servidor. La copia local se conserva sin marcar como importada.');
+    }
+    try { payload = await response.json(); } catch { payload = null; }
+    if (response.status === 409 && payload?.error === 'confirmation_required' && !confirmMerge) {
+      if (!confirm('El servidor ya tiene datos. ¿Combinar la copia local con ellos?')) {
+        throw Error('Importación cancelada.');
+      }
+      confirmMerge = true;
+      continue;
+    }
+    if (!response.ok) {
+      throw Error(payload?.detail || `No se pudo importar la copia local (${response.status}).`);
+    }
+    break;
+  }
+  if (!payload || payload.ok !== true) throw Error('No se pudo importar la copia local.');
+  const wasEmpty = gate.serverEmpty && !confirmMerge;
+  let fresh;
+  try {
+    fresh = await getServerState();
+  } catch {
+    throw Error('La importación se envió, pero no se pudo releer el servidor para verificarla. La copia local se conserva.');
+  }
+  if (!verifyImported(payload, fresh, gate.legacy, wasEmpty)) {
+    throw Error('La importación no coincide con lo guardado en el servidor. La copia local se conserva y no se marca como verificada.');
+  }
+  applyServer(fresh);
+  commitMigrationVerified(gate, payload, fresh);
+  render();
+  notice('Historial importado y verificado.');
+  resumePending();
+}
+function commitMigrationVerified(gate, payload, fresh) {
+  try {
+    localStorage.setItem(markerKey, JSON.stringify({
+      status:'verified', digest:gate.legacy.digest, at:Date.now(),
+      counts:payload.imported.counts, ids:payload.imported.ids
+    }));
+  } catch { /* el marcador es best-effort; la copia original sigue intacta */ }
+  migration = null;
+  corruptWarning = '';
+  conflict = null;
+  pendingRetry = null;
+  renderRecovery();
+}
+function downloadText(text, filename, type = 'application/json') {
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([text], {type}));
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+function exportLegacy() {
+  const legacy = migration?.legacy || readLegacy();
+  if (!legacy) throw Error('No hay copia local que exportar.');
+  const name = legacy.error ? 'refire-studio-danado.json' : 'refire-studio-local.json';
+  downloadText(legacy.raw, name, 'application/json');
+}
+async function exportServer() {
+  if (db.current) {
+    cancelDraftSave();
+    db.current.updatedAt = Date.now();
+    await sendState({current:toSessionState(db.current, 'open')}, {onSuccess:() => render()});
+  }
+  let response;
+  try {
+    const options = {headers:{'X-Refire':'studio'}};
+    if (globalThis.AbortSignal?.timeout) options.signal = AbortSignal.timeout(30000);
+    response = await fetch('/api/studio/export', options);
+  } catch {
+    throw Error('No se pudo conectar con el servidor para exportar.');
+  }
+  if (!response.ok) throw Error('No se pudo exportar desde el servidor.');
+  const text = await response.text();
+  downloadText(text, 'refire.json', 'application/json');
+}
+async function clearServer() {
+  const options = {
+    method:'POST', headers:{'X-Refire':'studio','Content-Type':'application/json'}, body:'{}'
+  };
+  if (globalThis.AbortSignal?.timeout) options.signal = AbortSignal.timeout(30000);
+  const response = await fetch('/api/studio/clear', options);
+  let payload = null;
+  try { payload = await response.json(); } catch { /* sin JSON */ }
+  if (!response.ok || payload?.ok !== true) {
+    throw Error(payload?.detail || 'No se pudo borrar el estudio en el servidor.');
+  }
+  applyServer({state:payload.state, versions:payload.versions});
+  ensureModel();
+}
+
+function request(action, data) {
   const raw = data instanceof Blob;
   if (['reply','scene','help'].includes(action)) data.model=db.model;
-  const response = await fetch('/api/coach/' + action, {
+  const options = {
     method:'POST', headers:{'X-Refire':'studio','Content-Type':raw ? data.type : 'application/json'},
-    body:raw ? data : JSON.stringify(data), signal:AbortSignal.timeout(250000)
+    body:raw ? data : JSON.stringify(data)
+  };
+  if (globalThis.AbortSignal?.timeout) options.signal = AbortSignal.timeout(250000);
+  return fetch('/api/coach/' + action, options).then(async response => {
+    const result = await response.json();
+    if (!response.ok) throw Error(result.detail || 'No se pudo completar la petición.');
+    return result;
   });
-  const result = await response.json();
-  if (!response.ok) throw Error(result.detail || 'No se pudo completar la petición.');
-  return result;
 }
 function silence() {
   playback++;
@@ -73,14 +719,14 @@ function home() {
   const recommended = db.history.length && db.history.length % 5 === 0
     ? catalog.findIndex(scene=>scene.kind==='Evaluación') + Math.floor(db.history.length/5-1)%3
     : db.history.length * 5;
-  const i = (recommended + offset) % catalog.length;
+  const i = catalog.length ? (recommended + offset) % catalog.length : 0;
   const next = due()[0];
   return `<div class="row"><h1>¿Hablamos en inglés?</h1>${button('Hablar con Sam','tutor')}</div>
     <p class="sub">${db.history.length ? 'Tu próximo objetivo · ' + esc(db.history[0].focus) : 'Sam, tu profesor · Empieza con una conversación corta o cuéntame qué quieres practicar.'}</p>
     ${db.current ? '<div class="card row">Tienes una conversación en curso.'+button('Continuar','resume')+'</div>' : ''}
     ${next ? '<div class="row card">Tienes '+due().length+' expresiones para repasar.'+button('Recuperar de memoria','recall',db.cards.indexOf(next),true)+'</div>' : ''}
     ${db.history.length ? button('Practicar el último objetivo →','transfer',db.history[0].time) : ''}
-    ${banner(catalog[i],i)}
+    ${catalog.length ? banner(catalog[i],i) : ''}
     <h2>Entrena a tu ritmo</h2><div class="grid">
     ${[['Entrevista','Defiende tu experiencia en una entrevista.'],['Reformular','Di lo mismo con otras palabras.'],['Rápidas','Improvisa una respuesta breve.']].map(([k,p]) =>
     `<article class="card">${tag(k)}<p>${p}</p><div class="actions">${button('Ver escenas →','filter',k)}</div></article>`).join('')}</div>`;
@@ -160,13 +806,28 @@ function settings() {
     <label><input id="auto" type="checkbox" ${db.audio?'checked':''}> Leer las respuestas en voz alta</label>
     <label><input id="preview" type="checkbox" ${db.preview?'checked':''}> Revisar la transcripción antes de enviarla</label>
     ${button('Guardar','settings','',true)}</div>
-    <p>Este navegador guarda tu conversación en curso, las revisiones y las expresiones. El audio se procesa localmente. El texto se envía al modelo configurado. Sam recibe tus notas y objetivos recientes.</p>
+    <p>El estudio guarda tu conversación en curso, las revisiones, las expresiones y las preferencias en el servidor local. El audio se procesa localmente. El texto se envía al modelo configurado. Sam recibe tus notas y objetivos recientes.</p>
     <p>La grabación termina automáticamente a los 90 segundos. Puedes encadenar tantos turnos como quieras. Para pedir una pista en español, escribe en el desplegable de ayuda.</p>
     <div class="actions">${button('Exportar datos','export')}${button('Borrar datos del profesor','clear')}</div></div>`;
 }
 function render() {
+  renderRecovery();
+  if (bootFailure) {
+    document.querySelectorAll('nav a').forEach(a=>a.classList.remove('active'));
+    $('view').innerHTML = `<fieldset id="panel"><div class="narrow"><h1>No se pudo cargar el estudio</h1>
+      <div class="card"><p>${esc(bootFailure)}</p><p class="sub">La copia local de este navegador no se ha tocado.</p>
+      <div class="actions">${button('Reintentar','retry-boot','',true)}
+      ${readLegacy() ? button('Exportar copia local','export-legacy') : ''}</div></div></div></fieldset>`;
+    $('panel').disabled = busy;
+    return;
+  }
+  if (migration && !migration.dismissed) {
+    document.querySelectorAll('nav a').forEach(a=>a.classList.remove('active'));
+    $('view').innerHTML = '<fieldset id="panel">' + migrationView() + '</fieldset>';
+    $('panel').disabled = busy;
+    return;
+  }
   const page = route();
-  if (page==='progress' && db.unread) {db.unread=false;save();}
   updateBadge();
   const pages = {home,practice,library,progress,settings,chat};
   document.querySelectorAll('nav a').forEach(a=>a.classList.toggle('active',a.hash==='#'+page));
@@ -175,7 +836,23 @@ function render() {
   if ($('log')) $('log').scrollTop = $('log').scrollHeight;
   if ($('filter')) $('filter').onchange = e=>{filter=e.target.value;render();};
   if ($('draft')) {
-    $('draft').oninput = e=>{db.current.draft=e.target.value;save();};
+    $('draft').oninput = e=>{
+      if (!db.current) return;
+      db.current.draft = e.target.value;
+      db.current.updatedAt = Date.now();
+      cancelDraftSave();
+      draftTimer = setTimeout(() => {
+        draftTimer = null;
+        if (!db.current) return;
+        sendState({current:toSessionState(db.current, 'open')}).catch(() => {});
+      }, 450);
+    };
+    $('draft').onblur = () => {
+      if (!db.current || !draftTimer) return;
+      cancelDraftSave();
+      db.current.updatedAt = Date.now();
+      sendState({current:toSessionState(db.current, 'open')}).catch(() => {});
+    };
     $('draft').onkeydown = e=>{
       if (e.key==='Enter' && !e.shiftKey && !e.isComposing) {
         e.preventDefault();
@@ -184,26 +861,47 @@ function render() {
     };
   }
 }
-function begin(scene) {
+async function begin(scene) {
   if (db.current && !confirm('¿Descartar la conversación en curso?')) return;
-  db.current = {...scene, session:jobId(), lines:[scene.opener], aids:0, draft:''};
-  save();
+  const old = db.current;
+  if (old) {
+    cancelDraftSave();
+    await deleteEntity('session', old.id, old.version);
+    db.current = null;
+  }
+  const now = Date.now();
+  const s = {...scene, session:jobId(), lines:[scene.opener || ''], aids:0, draft:'',
+    metrics:{}, turnMeta:[{created_at:now, model:null, ms:null}], createdAt:now, updatedAt:now};
+  s.id = s.session;
+  try {
+    await sendState({current:toSessionState(s, 'open')}, {onSuccess:() => {db.current = s;}});
+  } catch (error) {
+    if (old) {
+      try { await sendState({current:toSessionState(old, 'open')}, {onSuccess:() => {db.current = old;}}); }
+      catch { /* la copia local sigue en memoria */ }
+    }
+    throw error;
+  }
   go('chat');
-  if (db.audio) speak(scene.opener);
+  if (db.audio) speak(s.opener);
 }
 function tutor(opener, goal='Habla de lo que quieras o pide un ejercicio.', extra={}) {
-  begin({title:'Sam',kind:'Profesor',tutor:true,goal,opener,...extra});
+  return begin({title:'Sam',kind:'Profesor',tutor:true,goal,opener,...extra});
 }
 async function custom(topic) {
   if (!topic.trim()) throw Error('Escribe una situación.');
   const scene = await request('scene',{topic:topic.slice(0,1200)});
-  if (['practice','progress','home'].includes(route())) begin({...scene,kind:'Personalizada'});
+  if (['practice','progress','home'].includes(route())) return begin({...scene,kind:'Personalizada'});
 }
-function addCard(phrase,cue) {
+async function addCard(phrase,cue) {
   if (!phrase || !cue) throw Error('Escribe la expresión y la pista.');
   if (db.cards.some(c=>c.phrase.toLowerCase()===phrase.toLowerCase())) throw Error('Ya está en Mi inglés.');
-  db.cards.push({phrase,cue,level:0,uses:0,due:Date.now()});
-  save();
+  const now = Date.now();
+  const card = {id:jobId(), phrase, cue, level:0, uses:0, due:now, createdAt:now, updatedAt:now};
+  await sendState({cards:[toCardState(card)]}, {onSuccess:() => {
+    card.version = versions.cards?.[card.id];
+    db.cards.push(card);
+  }});
   go('library');
 }
 function grade(card, ok) {
@@ -221,23 +919,37 @@ async function send(s) {
     .filter(Boolean).join('\n').slice(0,3000) || 'First conversation';
   const reply = await request('reply',{session:s.session,kind:s.target?'Repaso':s.kind,lines,role:s.role,tutor:s.tutor,notes:s.tutor?notes:undefined});
   if (reply.text.length>4000) throw Error('Respuesta demasiado larga. Intenta reformular la pregunta.');
+  cancelDraftSave();
+  const now = Date.now();
   s.lines.push(line,reply.text);
   s.metrics ??= {};
-  s.metrics[s.lines.length-1]={ms:reply.ms,model:reply.model};
-  s.draft='';
-  save();
-  render();
+  const index = s.lines.length-1;
+  s.metrics[index] = {ms:reply.ms, model:reply.model};
+  s.turnMeta ??= [];
+  while (s.turnMeta.length < s.lines.length) s.turnMeta.push({});
+  s.turnMeta[index-1] = {...(s.turnMeta[index-1]||{}), created_at:now};
+  s.turnMeta[index] = {...(s.turnMeta[index]||{}), created_at:now, model:reply.model, ms:reply.ms};
+  s.draft = '';
+  s.updatedAt = now;
+  try {
+    await sendState({current:toSessionState(s, 'open')}, {onSuccess:() => {render();}});
+  } catch (error) {
+    if (conflict) conflict.draft = s.draft;
+    render();
+    throw error;
+  }
   if (route()==='chat' && db.audio) speak(reply.text);
 }
 function jobId() {
   return crypto.randomUUID().replaceAll('-','');
 }
 function modelLabel(model) {
-  return model ? (connection.models[model] || model) : connection.provider;
+  return model ? (connection?.models?.[model] || model) : (connection?.provider || '');
 }
 function updateBadge() {
   const count = db.pending.length;
   const failed = db.pending.filter(j=>j.error).length;
+  if (!$('jobs')) return;
   $('jobs').textContent = failed ? ' · '+failed+' con error' :
     count ? ' · '+count+' en curso' : db.unread ? ' · ✓' : '';
 }
@@ -248,74 +960,136 @@ function pendingCard(job) {
     <small>${esc(modelLabel(job.model))} · ${job.turns} turnos</small>
     <div class="actions">${job.error ? button('Reintentar con '+esc(modelLabel(connection.review_model)),'reanalyze',job.id) : ''}
     <a class="button" href="#practice">Seguir practicando →</a></div>
-    <details><summary>Ver conversación</summary>${job.dialogue.map(esc).join('<br>')}</details></article>`;
+    <details><summary>Ver conversación</summary>${(job.dialogue||[]).map(esc).join('<br>')}</details></article>`;
 }
 function refreshJob(job) {
-  save();
   updateBadge();
   const el=$('pending-'+job.id);
   if (el) el.outerHTML=pendingCard(job);
 }
 const subscriptions = new Set();
 function watch(job) {
-  if (subscriptions.size>=3) {
-    setTimeout(()=>watch(job),1000);
+  if (watched.has(job.id) || subscriptions.size>=3) {
+    if (!watched.has(job.id)) setTimeout(()=>watch(job),1000);
     return;
   }
   const source=new EventSource('/api/coach/reviews/'+job.id);
   subscriptions.add(source);
+  watched.add(job.id);
   source.onmessage=({data})=>{
-    const event=JSON.parse(data);
+    let event;
+    try { event = JSON.parse(data); } catch { return; }
     job.state=event.state;
     if (['queued','running'].includes(event.state)) return refreshJob(job);
     source.close();
     subscriptions.delete(source);
+    watched.delete(job.id);
     if (event.state!=='done') {
-      job.error=event.detail || 'El servidor ya no conserva el resultado. Puedes volver a solicitarlo.';
-      return refreshJob(job);
+      void failPending(job, event.detail || 'El servidor ya no conserva el resultado. Puedes volver a solicitarlo.',
+        event.error || 'review_missing');
+      return;
     }
-    db.pending=db.pending.filter(j=>j!==job);
-    db.history.push({...job,...event.result});
-    db.history.sort((a,b)=>b.time-a.time);
-    db.unread=route()!=='progress';
-    save();
-    updateBadge();
-    if (!db.unread) render();
+    void completePending(job, event.result);
   };
   source.onerror=()=>{
     if (source.readyState===EventSource.CLOSED) {
       subscriptions.delete(source);
-      setTimeout(()=>watch(job),3000);
+      watched.delete(job.id);
+      if (db.pending.includes(job) && !job.error) setTimeout(()=>watch(job),3000);
     }
   };
+}
+async function completePending(job, result) {
+  const now = Date.now();
+  const reviewState = toReviewState(job, 'done', {
+    strength:result.strength, focus:result.focus, next:result.next, items:result.items,
+    model:result.model ?? job.model, job:{state:'done', finished_at:now}
+  });
+  try {
+    await sendState({history:[reviewState]}, {onSuccess:() => {
+      db.pending = db.pending.filter(item => item !== job);
+      const entry = {...job, ...result, id:job.id, reviewId:job.reviewId || job.id,
+        session:job.session, time:job.time || now, createdAt:job.createdAt || job.time || now,
+        updatedAt:now, job:null};
+      entry.version = versions.reviews?.[entry.reviewId];
+      db.history.push(entry);
+      db.history.sort((a,b)=>b.time-a.time);
+      db.unread = route()!=='progress';
+      updateBadge();
+      if (!db.unread) render();
+    }});
+    updateBadge();
+  } catch {
+    renderRecovery();
+  }
+}
+async function failPending(job, message, code='review_failed') {
+  const updated = {...job, error:message, error_code:code, state:'failed'};
+  const reviewState = toReviewState(updated, 'failed', {
+    error_detail:message, error_code:code, job:{state:'failed', finished_at:Date.now()}
+  });
+  try {
+    await sendState({pending:[reviewState]}, {onSuccess:() => {
+      job.error = message;
+      job.error_code = code;
+      job.state = 'failed';
+      job.accepted = false;
+      refreshJob(job);
+    }});
+  } catch {
+    job.error = message;
+    job.error_code = code;
+    job.state = 'failed';
+    job.accepted = false;
+    refreshJob(job);
+  }
 }
 async function submitReview(job) {
   try {
     await request('reviews',{id:job.id,session:job.session,lines:job.dialogue,goal:job.goal});
     job.accepted=true;
-    save();
     watch(job);
-  } catch (e) {
+  } catch (error) {
     setTimeout(()=>{
-      job.error=e.message;
-      refreshJob(job);
+      void failPending(job, error.message, 'review_failed');
     },250);
+  }
+}
+function resumePending() {
+  for (const job of db.pending) {
+    if (!job.error && job.state !== 'failed') void submitReview(job);
   }
 }
 function finish(s, remembered=false) {
   if (!s || s.lines.length<3) return;
   const words = s.lines.filter((_,i)=>i%2).join('\n').toLowerCase();
-  for (const card of db.cards) {
+  const cards = db.cards.map(card => ({...card}));
+  for (const card of cards) {
     if (card.phrase===s.target) grade(card,!s.aids && remembered);
     else if (!s.tutor && !s.aids && words.includes(card.phrase.toLowerCase())) card.uses++;
   }
-  const job={id:jobId(),session:s.session,model:connection.review_model,goal:s.goal,dialogue:s.lines,kind:s.kind,
-    time:Date.now(),turns:Math.floor(s.lines.length/2),title:s.title,aids:s.aids};
-  db.pending.unshift(job);
-  db.current=null;
-  save();
-  go('progress');
-  void submitReview(job);
+  const changed = cards.filter((card, index) =>
+    card.level !== db.cards[index].level || card.uses !== db.cards[index].uses
+    || card.due !== db.cards[index].due);
+  cancelDraftSave();
+  const now = Date.now();
+  s.updatedAt = now;
+  const job = {id:jobId(), session:s.session, model:connection.review_model, goal:s.goal,
+    dialogue:[...s.lines], kind:s.kind, time:now, createdAt:now, turns:Math.floor(s.lines.length/2),
+    title:s.title, aids:s.aids, state:'queued', attempt:1, jobCreatedAt:now, error:null};
+  job.reviewId = job.id;
+  const reviewState = toReviewState(job, 'pending');
+  const state = {sessions:[toSessionState(s, 'closed')], pending:[reviewState]};
+  if (changed.length) state.cards = changed.map(toCardState);
+  return sendState(state, {onSuccess: () => {
+    db.cards = cards;
+    job.version = versions.reviews?.[job.reviewId];
+    job.jobVersion = versions.jobs?.[job.id];
+    db.pending.unshift(job);
+    db.current = null;
+    go('progress');
+    void submitReview(job);
+  }});
 }
 function endRecording(cancel=false) {
   if (!recorder) return;
@@ -338,7 +1112,8 @@ async function mic(s) {
       render();
       const {text} = await request('listen',new Blob(chunks,{type:chunks[0]?.type || 'audio/webm'}));
       s.draft = [s.draft,text].filter(Boolean).join(' ');
-      save();
+      s.updatedAt = Date.now();
+      await sendState({current:toSessionState(s, 'open')}, {onSuccess:() => render()});
       render();
       if (!db.preview && route()==='chat') await send(s);
     },'Transcribiendo tu voz…');
@@ -357,7 +1132,7 @@ async function mic(s) {
   }
 }
 async function act(action,id) {
-  const s=db.current, c=db.cards[id], [time,index]=id.split('-');
+  const s=db.current, c=db.cards[id], [time,index]=String(id).split('-');
   const r=db.history.find(item=>item.time===Number(time));
   switch(action) {
     case 'start': return begin(catalog[id]);
@@ -373,13 +1148,20 @@ async function act(action,id) {
     case 'mic': return mic(s);
     case 'listen': return speak(s.lines[id]);
     case 'stop': return silence();
-    case 'undo': s.draft=s.lines.splice(-2)[0];break;
+    case 'undo': {
+      s.draft=s.lines.splice(-2)[0];
+      s.updatedAt=Date.now();
+      cancelDraftSave();
+      await sendState({current:toSessionState(s, 'open')}, {onSuccess:() => render()});
+      break;
+    }
     case 'discard':
       if (s.lines.length>1 && !confirm('¿Descartar sin guardar una revisión?')) return;
-      db.current=null;save();return go('home');
+      cancelDraftSave();
+      await deleteEntity('session', s.id, s.version, {onSuccess:() => {db.current = null;}});
+      return go('home');
     case 'help': {
       const answer=await request('help',{session:s.session,lines:s.lines,question:$('question').value.trim() || 'Give me a useful phrase.'});
-      save();
       if ($('clue')) $('clue').textContent=answer.text;
       return;
     }
@@ -387,9 +1169,19 @@ async function act(action,id) {
     case 'reanalyze': {
       const job=db.pending.find(j=>j.id===id);
       if (!job?.error) return;
-      if (job.accepted || job.model!==connection.review_model) job.id=jobId();
-      Object.assign(job,{model:connection.review_model,error:null,accepted:false,state:'queued'});
-      save();render();
+      const now=Date.now();
+      const previous={...job};
+      const nextJob={...job, id:jobId(), reviewId:job.reviewId || job.id, attempt:(job.attempt||1)+1,
+        model:connection.review_model, error:null, error_code:null, state:'queued', accepted:false,
+        jobCreatedAt:now, started_at:null, finished_at:null};
+      const reviewState=toReviewState(nextJob, 'pending');
+      await sendState({pending:[reviewState]}, {onSuccess:() => {
+        Object.assign(job, {id:nextJob.id, attempt:nextJob.attempt, model:nextJob.model,
+          error:null, error_code:null, state:'queued', accepted:false, jobCreatedAt:now,
+          started_at:null, finished_at:null, version:versions.reviews?.[nextJob.reviewId],
+          jobVersion:versions.jobs?.[nextJob.id]});
+      }});
+      render();
       void submitReview(job);
       return;
     }
@@ -401,31 +1193,68 @@ async function act(action,id) {
     case 'edit': {
       const phrase=prompt('Expresión',c.phrase)?.trim();
       const cue=phrase && prompt('Situación',c.cue)?.trim();
-      if (cue) Object.assign(c,{phrase,cue});
+      if (cue && (phrase!==c.phrase || cue!==c.cue)) {
+        const updated={...c, phrase, cue, updatedAt:Date.now()};
+        await sendState({cards:[toCardState(updated)]}, {onSuccess:() => {
+          c.phrase=updated.phrase; c.cue=updated.cue; c.updatedAt=updated.updatedAt;
+          c.version=versions.cards?.[c.id];
+        }});
+      }
       break;
     }
-    case 'remove': if (confirm('¿Eliminar esta expresión?')) db.cards.splice(id,1);break;
+    case 'remove':
+      if (confirm('¿Eliminar esta expresión?')) {
+        await deleteEntity('card', c.id, c.version, {onSuccess:() => {
+          const position=db.cards.indexOf(c);
+          if (position>=0) db.cards.splice(position,1);
+        }});
+      }
+      break;
     case 'settings':
       if ($('model')) db.model=$('model').value;
       db.notes=$('notes').value.trim();db.audio=$('auto').checked;db.preview=$('preview').checked;
-      save();return go('home');
-    case 'export': {
-      const link=document.createElement('a');
-      link.href=URL.createObjectURL(new Blob([JSON.stringify(db,null,2)],{type:'application/json'}));
-      link.download='refire.json';link.click();setTimeout(()=>URL.revokeObjectURL(link.href),1000);return;
-    }
+      await sendState({preferences:toPreferencesState()});
+      return go('home');
+    case 'export': return exportServer();
+    case 'export-server': return exportServer();
+    case 'export-legacy': return exportLegacy();
     case 'clear':
       if (confirm('¿Borrar todo el historial, preferencias y expresiones del profesor en este navegador?')) {
-        localStorage.removeItem(storeKey);location.reload();
+        const legacy=readLegacy();
+        writeMarker({status:'cleared', digest:legacy?.digest || null, at:Date.now()});
+        try {
+          await clearServer();
+        } catch (error) {
+          notice(error.message || 'No se pudo borrar el estudio en el servidor.');
+          render();
+          throw error;
+        }
+        migration=null; corruptWarning=corruptWarning || ''; conflict=null; pendingRetry=null;
+        db.unread=false;
+        renderRecovery(); render();
+        return go('home');
       }
       return;
+    case 'import-legacy': return importLegacy();
+    case 'dismiss-migration':
+      if (migration) {
+        migration.dismissed=true;
+        if (migration.corrupt) corruptWarning=migration.legacy.error;
+      }
+      render();
+      resumePending();
+      return;
+    case 'retry-boot': return initApp();
+    case 'conflict-retry': return resolveConflictWithMine();
+    case 'conflict-server': return resolveConflictWithServer();
+    case 'retry-save': return retryFailedSave();
   }
-  save();render();
+  render();
 }
 async function run(fn,message='Preparando…') {
   if (busy) return;
   busy=true;
-  $('panel').disabled=true;
+  if ($('panel')) $('panel').disabled=true;
   notice();
   const delay=setTimeout(()=>notice(message),450);
   try {
@@ -436,20 +1265,24 @@ async function run(fn,message='Preparando…') {
   } finally {
     clearTimeout(delay);
     busy=false;
-    $('panel').disabled=false;
+    if ($('panel')) $('panel').disabled=false;
   }
 }
-$('view').onclick = e=>{
+function handleAction(e) {
   const b=e.target.closest('button');
   if (!b) return;
   silence();
   run(()=>act(b.dataset.action,b.dataset.id),'Un momento, Sam está preparando la respuesta…');
-};
+}
+$('view').onclick = handleAction;
+if ($('recovery')) $('recovery').onclick = handleAction;
 $('view').addEventListener('toggle', e=>{
   if (e.target.open && route()==='chat' && db.current && db.current.lastAid!==db.current.lines.length) {
     db.current.lastAid=db.current.lines.length;
     db.current.aids++;
-    save();
+    db.current.updatedAt=Date.now();
+    cancelDraftSave();
+    sendState({current:toSessionState(db.current, 'open')}, {onSuccess:() => render()}).catch(()=>{});
   }
 },true);
 window.onhashchange=()=>{
@@ -464,15 +1297,54 @@ window.onpagehide=()=>{
   silence();
   for (const source of subscriptions) source.close();
   subscriptions.clear();
+  watched.clear();
 };
 window.onpageshow=e=>{if (e.persisted) location.reload();};
-Promise.all([fetch('scenes.json').then(r=>r.json()),request('models',{})]).then(([data,models])=>{
+
+async function initApp() {
+  booted=false;
+  bootFailure='';
+  migration=null;
+  corruptWarning='';
+  conflict=null;
+  pendingRetry=null;
+  for (const source of subscriptions) source.close();
+  subscriptions.clear();
+  watched.clear();
+  notice('Cargando…');
+  try {
+    const [data,models,server] = await Promise.all([
+      fetch('scenes.json').then(response=>response.json()),
+      request('models',{}),
+      getServerState()
+    ]);
     connection=models;
-    if (!Object.hasOwn(models.models,db.model)) db.model=models.default;
     catalog=data;
-    render();
-    for (const job of db.pending) {
-      if (!job.error) job.accepted ? watch(job) : void submitReview(job);
+    if (!Object.hasOwn(models.models || {}, db.model)) db.model=models.default;
+    applyServer(server);
+    ensureModel();
+    const legacy=readLegacy();
+    const marker=readMarker();
+    const serverEmpty=isEmptyState(server.state);
+    if (legacy) {
+      if (marker && marker.digest===legacy.digest && ['verified','cleared'].includes(marker.status)) {
+        // copia original ya importada o borrada explícitamente: no se reimporta
+      } else if (legacy.error) {
+        if (serverEmpty) migration={corrupt:true, legacy, serverEmpty:true, dismissed:false};
+        else corruptWarning=legacy.error;
+      } else {
+        migration={legacy, serverEmpty, inventory:inventory(legacy.data), dismissed:false};
+      }
     }
-  })
-  .catch(()=>notice('No se pudieron cargar las escenas. Recarga la página.'));
+    booted=true;
+    notice();
+    render();
+    if (!migration || migration.dismissed) resumePending();
+  } catch (error) {
+    booted=false;
+    bootFailure=error.message || 'No se pudo cargar el estudio.';
+    notice();
+    render();
+  }
+}
+initApp();

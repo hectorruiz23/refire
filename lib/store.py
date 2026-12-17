@@ -907,6 +907,16 @@ class StudioStore:
             cursor = conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
             return cursor.rowcount > 0
 
+    def clear_state(self) -> None:
+        """Vacía todas las tablas del estudio en una sola transacción."""
+        with self._write() as conn:
+            conn.execute("DELETE FROM jobs")
+            conn.execute("DELETE FROM reviews")
+            conn.execute("DELETE FROM turns")
+            conn.execute("DELETE FROM cards")
+            conn.execute("DELETE FROM preferences")
+            conn.execute("DELETE FROM sessions")
+
     # --- estado completo ---------------------------------------------------
 
     def load_state(self) -> dict:
