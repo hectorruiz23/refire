@@ -9,13 +9,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-PRIORITY_ORDER = ("resume", "review", "pattern", "scene")
+PRIORITY_ORDER = (
+    "resume", "review", "pattern", "scene",
+    "reformulate", "explain", "quick",
+)
 
 PRIORITY_LABELS = {
     "resume": "Reanudar",
     "review": "Repaso vencido",
     "pattern": "Patrón repetido",
     "scene": "Variedad",
+    "reformulate": "Reformular",
+    "explain": "Explicar sin palabras",
+    "quick": "Rápidas",
     "free": "Elección libre",
 }
 
@@ -26,6 +32,9 @@ DURATIONS = {
     "review": 3,
     "pattern": 10,
     "scene": 10,
+    "reformulate": 8,
+    "explain": 8,
+    "quick": 7,
     "free": 0,
 }
 TIME_OPTIONS = (5, 10, 15, 20, 30)

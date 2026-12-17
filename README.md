@@ -76,7 +76,15 @@ primera palabra y solución con ejemplo (en expresiones de una palabra se omite 
 primera palabra). Se separan la comunicación eficaz y la recuperación literal, se
 guardan primera respuesta, pista máxima y autoevaluación, y el acierto sin ayuda sube
 el nivel con los intervalos de siempre mientras el fallo o la ayuda vuelven a 10
-minutos; abandonar antes de responder no modifica la tarjeta.
+minutos; abandonar antes de responder no modifica la tarjeta. En Practicar hay tres
+actividades guiadas con voz o texto: Reformular cambia el tono conservando la intención
+—desacuerdo con un amigo y con dirección— y guarda ambos intentos vinculados; Explicar
+sin palabras indica términos prohibidos y los comprueba como palabras completas, así que
+«banking» no invalida «bank», y una transcripción corregida se vuelve a evaluar; Rápidas
+propone preguntas independientes en modo breve con preparación opcional y opción de
+saltar, que no suma error. Cada intento deja una observación, admite segundo intento y
+salida voluntaria; al abandonar se detienen el temporizador y el micrófono. Las tres
+aparecen también en el planificador.
 
 El estudio guarda tus conversaciones, revisiones, expresiones y preferencias en SQLite
 (`REFIRE_DATA/studio.sqlite3`), dentro del equipo. Al abrir la app por primera vez en un
@@ -234,6 +242,8 @@ Todo JSON UTF-8. Errores: `{"ok": false, "error": "<código>", "detail": "..."}`
 | POST | `/api/talk/end` | cierra la sesión y devuelve el informe |
 | GET | `/api/talk/events?since=N` | instantánea de eventos de la sesión de voz |
 | GET | `/api/tts` | `?text=` → WAV leído en inglés |
+| GET | `/api/studio/practice` | catálogo y sesión de las actividades guiadas; `?activity=…&task=…&session_id=…&now=…` |
+| POST | `/api/studio/practice` | `{action: start\|answer\|retry\|skip\|next\|correct\|help\|complete\|abandon, session_id, …}` |
 
 `static/` se sirve tal cual si existe (`/`, `/app.js`, `/static/…`). Sin `static/index.html`,
 `GET /` devuelve 404 y la API sigue funcionando.
@@ -265,6 +275,7 @@ lib/planner.py         planificador determinista de la siguiente práctica (RF-2
 lib/planner_policy.py  política de prioridad, duraciones y desempates de RF-27
 lib/oral_reference.py  referencia oral inicial, repetición y comparación (RF-36/RF-37)
 lib/recall.py          recuperación con pistas graduadas y calendario de Mi inglés (RF-29)
+lib/practice.py        reformular, explicar sin palabras y rápidas con evaluación local (RF-30)
 lib/audio.py           multipart + faster-whisper opcional + pausas en WAV
 lib/speech.py          medición local del habla: voz, pausas y ritmo (docs/speech-metrics.md)
 lib/shadow.py          banco de frases, tomas y llamada al analizador (curvas)

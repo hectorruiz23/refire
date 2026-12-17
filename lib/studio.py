@@ -11,7 +11,7 @@ import json
 import time
 from collections import OrderedDict
 
-from . import evidence, observations, oral_reference, planner, progress, recall, recurrence, store
+from . import evidence, observations, oral_reference, planner, practice, progress, recall, recurrence, store
 
 MAX_TEXT = 4000
 MAX_LONG_TEXT = 10000
@@ -115,6 +115,44 @@ class InvalidRecall(StudioError):
 class RecallNotFound(StudioError):
     code = "recall_not_found"
     status = 404
+
+
+class InvalidPractice(StudioError):
+    code = "invalid_practice"
+    status = 422
+
+
+class PracticeNotFound(StudioError):
+    code = "practice_not_found"
+    status = 404
+
+
+def _practice_exception(exc) -> StudioError:
+    if getattr(exc, "status", None) == 404 or getattr(exc, "code", None) == "practice_not_found":
+        return PracticeNotFound(exc.detail)
+    if getattr(exc, "status", None) == 400:
+        return InvalidQuery(exc.detail)
+    return InvalidPractice(exc.detail)
+
+
+def practice_payload(store_obj, *, activity=None, task=None, session_id=None,
+                     now=None, new=False) -> dict:
+    """Catálogo y sesión de las actividades guiadas (RF-30)."""
+    try:
+        return practice.open_payload(
+            store_obj, activity=activity, task=task, session_id=session_id,
+            now=now, new=new,
+        )
+    except practice.PracticeError as exc:
+        raise _practice_exception(exc) from exc
+
+
+def handle_practice(store_obj, body) -> dict:
+    """Acciones de las actividades guiadas (RF-30)."""
+    try:
+        return practice.handle(store_obj, body)
+    except practice.PracticeError as exc:
+        raise _practice_exception(exc) from exc
 
 
 def _now_ms() -> int:

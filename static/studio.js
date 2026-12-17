@@ -36,6 +36,9 @@ let dueRefreshTimer = null;
 let recall = {cardId:'', from:'', doc:null, draft:'', loading:null, loaded:null,
   failed:null, error:'', recorder:null, timer:null};
 let oralInvitationDeferred = false;
+let practiceState = {activity:'', task:'', doc:null, draft:'', loading:null, loaded:null,
+  failed:null, error:'', recorder:null, timer:null, prepTimer:null, prepUntil:0,
+  prepKey:'', prepRemaining:0, correcting:'', correctionDraft:'', showHelp:false};
 const watched = new Set();
 const route = () => location.hash.slice(1).split('?')[0] || 'home';
 const hashParams = () => new URLSearchParams(location.hash.split('?')[1] || '');
@@ -781,7 +784,8 @@ function planHash(overrides = {}) {
 }
 // Solo se ofrecen las actividades que el estudio ya sabe iniciar. Si el
 // planificador devuelve un tipo futuro, se oculta hasta que tenga flujo real.
-const implementedKinds = new Set(['resume', 'review', 'pattern', 'scene', 'free']);
+const implementedKinds = new Set(['resume', 'review', 'pattern', 'scene', 'free',
+  'reformulate', 'explain', 'quick']);
 function isImplementedAction(action) {
   return !!(action && typeof action === 'object' && implementedKinds.has(action.kind));
 }
@@ -884,6 +888,10 @@ function plannerCard() {
       alternatives.slice(0, 4).map(alt => '<li><div><b>' + esc(alt.title || '') + '</b> <small>' +
         esc(String(alt.estimated_minutes ?? 0)) + ' min · ' + esc(alt.reason || '') + '</small></div>' +
         button('Probar', 'next-start', alt.id) + '</li>').join('') + '</ul></div>' : '') +
+    (Array.isArray(doc.activities) && doc.activities.length ? '<div class="planner-activities"><h3>Actividades guiadas</h3><ul>' +
+      doc.activities.map(act => '<li><div><b>' + esc(act.title || '') + '</b> <small>' +
+        esc(String(act.estimated_minutes ?? 0)) + ' min · ' + esc(act.objective || '') + '</small></div>' +
+        button('Empezar', 'next-start', act.id) + '</li>').join('') + '</ul></div>' : '') +
     '</section>';
 }
 function plannerFallback() {
@@ -1209,6 +1217,314 @@ async function recallMic() {
     throw error;
   }
 }
+const PRACTICE_ACTIVITIES = [
+  {kind:'reformulate', label:'Reformular',
+   description:'Cambia el registro sin cambiar la intención: expresa lo mismo a un amigo y a dirección.',
+   defaultTask:'disagree',
+   tasks:[['disagree','Desacuerdo (amigo y dirección)'],['decline','Rechazo (compañero y cliente)'],['apologize','Disculpa (compañero y cliente)']]},
+  {kind:'explain', label:'Explicar sin palabras',
+   description:'Explica una idea sin usar los términos prohibidos; se comprueban palabras completas.',
+   defaultTask:'mortgage',
+   tasks:[['mortgage','Una hipoteca (sin house ni bank)'],['inflation','La inflación (sin money ni price)'],['remote-work','Trabajo remoto (sin internet ni office)']]},
+  {kind:'quick', label:'Rápidas',
+   description:'Preguntas independientes en modo breve, con preparación opcional y opción de saltar.',
+   defaultTask:'everyday',
+   tasks:[['everyday','Cotidiano'],['work','Trabajo'],['news','Noticias (resumir y opinar)']]}
+];
+function practiceKeyFromHash() {
+  const params = hashParams();
+  const activity = route() === 'practice' ? (params.get('activity') || '') : '';
+  return activity ? activity + '|' + (params.get('task') || '') : '';
+}
+function practiceHash(activity, task = '') {
+  const query = new URLSearchParams();
+  query.set('activity', activity);
+  if (task) query.set('task', task);
+  return '#practice?' + query.toString();
+}
+function stopPracticeTimer() {
+  if (practiceState.prepTimer) clearInterval(practiceState.prepTimer);
+  practiceState.prepTimer = null;
+  practiceState.prepKey = '';
+  practiceState.prepUntil = 0;
+  practiceState.prepRemaining = 0;
+}
+function endPracticeRecording(cancel = false) {
+  clearTimeout(practiceState.timer);
+  practiceState.timer = null;
+  const recorder = practiceState.recorder;
+  if (!recorder) return;
+  practiceState.recorder = null;
+  if (cancel) recorder.onstop = null;
+  try { recorder.stop(); } catch { /* ya detenido */ }
+  const stream = recorder.stream;
+  if (stream && stream.getTracks) stream.getTracks().forEach(t => t.stop());
+}
+function startPracticeTimer() {
+  if (practiceState.prepTimer) clearInterval(practiceState.prepTimer);
+  practiceState.prepTimer = null;
+  const doc = practiceState.doc;
+  if (route() !== 'practice' || !doc || doc.activity !== 'quick'
+      || doc.status !== 'open' || !doc.can_answer || !(doc.prep_seconds > 0)) return;
+  const key = doc.id + ':' + doc.position + ':' + (Array.isArray(doc.attempts) ? doc.attempts.length : 0);
+  const now = Date.now();
+  if (practiceState.prepKey !== key || !practiceState.prepUntil || practiceState.prepUntil <= now) {
+    practiceState.prepKey = key;
+    practiceState.prepUntil = now + Number(doc.prep_seconds) * 1000;
+  }
+  const tick = () => {
+    const left = Math.max(0, Math.ceil((practiceState.prepUntil - Date.now()) / 1000));
+    practiceState.prepRemaining = left;
+    const node = $('practice-timer');
+    if (node) node.textContent = left > 0 ? left + ' s' : 'Puedes responder ya';
+    if (left <= 0 && practiceState.prepTimer) {
+      clearInterval(practiceState.prepTimer);
+      practiceState.prepTimer = null;
+    }
+  };
+  tick();
+  practiceState.prepTimer = setInterval(tick, 250);
+}
+function practiceActivityCards() {
+  return `<section class="practice-guided" aria-label="Actividades guiadas"><h2>Actividades guiadas</h2>
+    <p class="sub">Tres recorridos breves con voz o texto: consigna oral, segundo intento y salida voluntaria.</p>
+    <div class="grid practice-activities">${PRACTICE_ACTIVITIES.map(item =>
+      `<article class="card practice-activity" data-activity="${esc(item.kind)}">${tag(item.label)}
+      <h3>${esc(item.label)}</h3><p>${esc(item.description)}</p>
+      <div class="actions"><a class="button primary" href="${esc(practiceHash(item.kind, item.defaultTask))}">Empezar ${esc(item.label)} →</a></div>
+      <p class="sub practice-task-links">Consignas: ${item.tasks.map(([id,label]) =>
+        `<a href="${esc(practiceHash(item.kind, id))}">${esc(label)}</a>`).join(' · ')}</p>
+      </article>`).join('')}</div></section>`;
+}
+function practiceAttemptCard(doc, attempt, index) {
+  const ev = attempt.evaluation || {};
+  const skipped = !!attempt.skipped;
+  let detail = '';
+  if (doc.activity === 'reformulate') {
+    detail = `<p><b>Significado:</b> ${ev.meaning_preserved ? 'se conserva la intención' : 'cambia el significado'} · <b>Tono:</b> ${esc(ev.register_label || ev.register || 'neutro')} → ${esc(ev.target_register_label || ev.target_register || '')}</p>
+      <p><b>Cambio de tono:</b> ${ev.tone_changed ? 'sí' : 'no'} · <b>Cambio de significado:</b> ${ev.meaning_changed ? 'sí' : 'no'}</p>`;
+  } else if (doc.activity === 'explain') {
+    detail = `<p><b>Términos prohibidos:</b> ${(doc.forbidden || []).map(t => `<code>${esc(t)}</code>`).join(', ') || '—'}</p>` +
+      ((ev.forbidden_used || []).length
+        ? `<p class="practice-fail"><b>Usados como palabra completa:</b> ${esc(ev.forbidden_used.join(', '))}</p>`
+        : '<p class="practice-pass"><b>Sin términos prohibidos.</b></p>') +
+      ((ev.whole_word_ignored || []).length
+        ? `<p class="sub">Palabras más largas admitidas: ${esc(ev.whole_word_ignored.join(', '))}</p>` : '');
+  } else if (skipped) {
+    detail = '<p class="practice-pass"><b>Saltada:</b> no suma error.</p>';
+  } else {
+    detail = `<p><b>Error:</b> ${ev.error ? 'sí' : 'no'} · <b>Palabras:</b> ${esc(String(ev.word_count ?? 0))}</p>`;
+  }
+  const original = attempt.corrected && attempt.original_text && attempt.original_text !== attempt.text
+    ? `<p class="sub"><b>Transcripción original:</b> <span lang="en">${esc(attempt.original_text)}</span></p>` : '';
+  const linked = attempt.previous_attempt_id
+    ? `<small class="practice-linked">Vinculado al intento anterior (${esc(String(attempt.previous_attempt_id).slice(0,8))}…).</small>` : '';
+  const correction = skipped ? '' : (
+    practiceState.correcting === attempt.id
+      ? `<div class="practice-correct-box"><label for="practice-correct-text">Corregir transcripción</label>
+        <textarea id="practice-correct-text" maxlength="4000">${esc(practiceState.correctionDraft || attempt.text)}</textarea>
+        <div class="actions">${button('Guardar corrección','practice-correct-save',attempt.id,true)}${button('Cancelar','practice-correct-cancel')}</div></div>`
+      : `<div class="actions">${button('Corregir transcripción','practice-correct',attempt.id)}</div>`
+  );
+  return `<article class="card practice-attempt" data-attempt="${esc(attempt.id)}">
+    <div class="planner-head">${tag('Intento ' + (attempt.attempt_number || index + 1))}
+    <span class="badge ${ev.ok ? 'badge-accepted' : skipped ? '' : 'badge-pending'}">${skipped ? 'Saltada' : ev.ok ? 'Logrado' : 'Por mejorar'}</span></div>
+    ${attempt.text ? `<p lang="en" class="practice-attempt-text">${esc(attempt.text)}</p>` : ''}
+    ${original}
+    <p class="practice-observation" role="status">${esc(attempt.observation || ev.observation || '')}</p>
+    ${detail}
+    ${attempt.corrected ? '<small>Transcripción corregida y reevaluada.</small>' : ''}
+    ${linked}
+    ${correction}
+  </article>`;
+}
+function practiceView() {
+  const activity = hashParams().get('activity') || '';
+  const key = practiceKeyFromHash();
+  if (!practiceState.doc) {
+    if (practiceState.failed === key || !activity) {
+      return `<div class="narrow practice-view"><h1>No se pudo abrir la actividad</h1>
+        <div class="card"><p>${esc(practiceState.error || 'La actividad indicada no está disponible.')}</p>
+        <div class="actions"><a class="button primary" href="#practice">Volver a Practicar</a></div></div></div>`;
+    }
+    return `<div class="narrow practice-view" aria-busy="true"><h1>Actividad guiada</h1>
+      <div class="card"><p class="sub">Cargando la consigna…</p></div></div>`;
+  }
+  const doc = practiceState.doc;
+  const attempts = Array.isArray(doc.attempts) ? doc.attempts : [];
+  const statusLabel = doc.status === 'completed' ? 'Completada' : doc.status === 'abandoned' ? 'Abandonada' : 'En curso';
+  const forbidden = Array.isArray(doc.forbidden) ? doc.forbidden : [];
+  const promptCard = `<section class="card practice-prompt-card">
+    <div class="planner-head">${tag(doc.activity_label || doc.activity)}<span class="badge">${esc(statusLabel)}</span></div>
+    <h1>${esc(doc.title || '')}</h1>
+    <p>${esc(doc.goal || '')}</p>
+    ${doc.prompt ? `<p class="practice-prompt" lang="en">${esc(doc.prompt)}</p>` : ''}
+    ${doc.brief ? `<p class="sub">${esc(doc.brief)}</p>` : ''}
+    ${forbidden.length ? `<p class="practice-forbidden"><b>Términos prohibidos:</b> ${forbidden.map(t => `<code>${esc(t)}</code>`).join(' · ')}</p>` : ''}
+    ${doc.activity === 'quick' && doc.questions_total ? `<p class="sub">Pregunta ${Number(doc.question_index || 0) + 1} de ${doc.questions_total} · Preguntas independientes · Modo breve</p>` : ''}
+    ${doc.activity === 'quick' && doc.status === 'open' && doc.prep_seconds > 0
+      ? `<p class="sub practice-prep">Preparación opcional: <span id="practice-timer">${esc(String(doc.prep_seconds))} s</span> ${button('Empezar ya','practice-prep-skip')}</p>` : ''}
+    <div class="actions">${button('Escuchar consigna','practice-listen')}</div>
+  </section>`;
+  const attemptsHere = attempts.filter(item => item.position === doc.position && !item.skipped);
+  const hasAttemptHere = attempts.some(item => item.position === doc.position);
+  const retryLabel = doc.can_answer && attemptsHere.length > 0
+    ? (doc.activity === 'reformulate' ? 'Segundo intento — nuevo registro' : 'Segundo intento (opcional)')
+    : (doc.activity === 'reformulate' && doc.position > 0 ? 'Segundo intento — nuevo registro' : 'Tu respuesta en inglés');
+  let answerBlock = '';
+  if (doc.status === 'open') {
+    if (doc.can_answer) {
+      const nextBtn = doc.activity === 'quick' && hasAttemptHere
+        ? button(doc.next_available ? 'Siguiente pregunta' : 'Terminar', 'practice-next') : '';
+      const skipBtn = doc.activity === 'quick' && !hasAttemptHere ? button('Saltar', 'practice-skip') : '';
+      const finishBtn = doc.activity !== 'quick' && attempts.length ? button('Terminar', 'practice-complete') : '';
+      answerBlock = `<section class="card practice-answer-card">
+        <label for="practice-answer">${esc(retryLabel)}</label>
+        <textarea id="practice-answer" maxlength="4000" aria-label="Tu respuesta en inglés" placeholder="Habla o escribe tu respuesta en inglés…">${esc(practiceState.draft)}</textarea>
+        <div class="actions">
+          ${button('● Grabar','practice-mic','',true)}${button(doc.can_retry ? 'Enviar segundo intento' : 'Enviar intento','practice-submit')}
+          ${button('Escuchar consigna','practice-listen')}${button('Pedir pista','practice-help')}${skipBtn}${nextBtn}${finishBtn}${button('Salir','practice-abandon')}
+        </div>
+        <small>Enter para enviar · Habla o escribe · La grabación se detiene al salir</small>
+        <details class="practice-help" ${practiceState.showHelp ? 'open' : ''}><summary>Me he quedado en blanco</summary>
+          <p>${esc(doc.hint || practiceState.hint || 'Pide una pista con «Pedir pista»; no resta intentos.')}</p>
+        </details>
+      </section>`;
+    } else if (doc.can_retry) {
+      answerBlock = `<section class="card practice-answer-card">
+        <p class="sub">${doc.activity === 'reformulate' ? 'Puedes probar el segundo intento con el otro registro.' : 'Puedes hacer un segundo intento cuando quieras.'}</p>
+        <div class="actions">${button('Segundo intento','practice-retry','',true)}${button('Terminar','practice-complete')}${button('Salir','practice-abandon')}</div>
+      </section>`;
+    } else {
+      answerBlock = `<section class="card practice-answer-card">
+        <p class="sub">Esta actividad ya tiene sus intentos. Puedes terminar o salir.</p>
+        <div class="actions">${button('Terminar','practice-complete','',true)}${button('Salir','practice-abandon')}</div>
+      </section>`;
+    }
+  }
+  const summary = doc.summary || {};
+  const summaryBlock = doc.status !== 'open'
+    ? `<section class="card practice-summary"><h2>Resumen</h2>
+      <p>Intentos: ${summary.attempts || 0} · Respondidos: ${summary.answered || 0} · Saltados: ${summary.skipped || 0} · Errores: ${summary.errors || 0} · Ayudas: ${summary.aids || 0}</p>
+      <div class="actions"><a class="button primary" href="#practice">Volver a Practicar</a><a class="button" href="#home">Ir a Hoy</a></div></section>` : '';
+  const comparison = doc.comparison && typeof doc.comparison === 'object'
+    ? `<section class="card practice-comparison"><h2>Comparación de intentos</h2>
+      <p><b>Cambio de tono:</b> ${doc.comparison.tone_changed ? 'sí' : 'no'} · <b>Cambio de significado:</b> ${doc.comparison.meaning_changed ? 'sí' : 'no'}</p>
+      <p class="sub">Intentos vinculados: ${esc((doc.comparison.linked_attempt_ids || []).map(id => String(id).slice(0,8) + '…').join(' ↔ '))}</p></section>` : '';
+  const item = PRACTICE_ACTIVITIES.find(row => row.kind === doc.activity);
+  const taskLinks = item ? item.tasks.filter(([id]) => id !== doc.task_id)
+    .map(([id,label]) => `<a href="${esc(practiceHash(doc.activity, id))}">${esc(label)}</a>`).join(' · ') : '';
+  return `<div class="narrow practice-view" data-activity="${esc(doc.activity)}" data-session="${esc(doc.id)}">
+    <p><a class="sub practice-back" href="#practice">← Practicar</a></p>
+    ${promptCard}
+    ${summaryBlock}
+    ${comparison}
+    <section class="practice-attempts"><h2>Intentos</h2>
+      ${attempts.length ? attempts.map((attempt, index) => practiceAttemptCard(doc, attempt, index)).join('')
+        : '<p class="sub">Aún no hay intentos. Escribe o graba tu primera respuesta.</p>'}
+    </section>
+    ${answerBlock}
+    ${taskLinks ? `<p class="sub practice-task-links">Otra consigna: ${taskLinks}</p>` : ''}
+  </div>`;
+}
+function applyPracticePayload(payload) {
+  const doc = payload?.session && typeof payload.session === 'object' ? payload.session
+    : (payload?.practice && typeof payload.practice === 'object' ? payload.practice : null);
+  if (!doc || !doc.id) return;
+  practiceState.doc = doc;
+  if (doc.hint) practiceState.hint = doc.hint;
+  if (doc.activity) practiceState.activity = doc.activity;
+  if (doc.task_id) practiceState.task = doc.task_id;
+}
+async function ensurePractice() {
+  if (route() !== 'practice') return;
+  const activity = hashParams().get('activity') || '';
+  if (!activity) return;
+  const key = practiceKeyFromHash();
+  if (practiceState.doc && practiceState.loaded === key) return;
+  if (practiceState.loading === key) return;
+  if (practiceState.failed === key) return;
+  practiceState.loading = key;
+  practiceState.activity = activity;
+  try {
+    const query = new URLSearchParams({activity});
+    const task = hashParams().get('task') || '';
+    if (task) query.set('task', task);
+    const payload = await fetchJson('/api/studio/practice?' + query.toString());
+    if (route() !== 'practice' || practiceKeyFromHash() !== key) return;
+    const doc = payload.session || payload.practice;
+    if (!doc || !doc.id) throw Error('No se pudo abrir la actividad.');
+    practiceState.doc = doc;
+    practiceState.loaded = key;
+    practiceState.failed = null;
+    practiceState.error = '';
+    practiceState.draft = '';
+    practiceState.correcting = '';
+    practiceState.correctionDraft = '';
+    practiceState.showHelp = false;
+    practiceState.hint = doc.hint || '';
+  } catch (error) {
+    practiceState.failed = key;
+    practiceState.error = error.message || 'No se pudo abrir la actividad.';
+  } finally {
+    if (practiceState.loading === key) practiceState.loading = null;
+    if (route() === 'practice' && practiceKeyFromHash() === key) render();
+  }
+}
+async function practiceRequest(payload) {
+  const result = await fetchJson('/api/studio/practice', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body:JSON.stringify(payload)
+  });
+  applyPracticePayload(result);
+  return result;
+}
+async function practiceMic() {
+  if (practiceState.recorder) return endPracticeRecording();
+  if (!navigator.mediaDevices || !window.MediaRecorder) {
+    throw Error('Micrófono no disponible. Escribe tu respuesta en el cuadro de texto.');
+  }
+  let stream;
+  try { stream = await navigator.mediaDevices.getUserMedia({audio:true}); }
+  catch { throw Error('No se pudo usar el micrófono. Escribe tu respuesta en el cuadro de texto.'); }
+  const sessionId = practiceState.doc?.id;
+  if (route() !== 'practice' || !practiceState.doc || practiceState.doc.id !== sessionId) {
+    stream.getTracks().forEach(t => t.stop());
+    return;
+  }
+  try {
+    const chunks = [];
+    const recorder = new MediaRecorder(stream);
+    practiceState.recorder = recorder;
+    recorder.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
+    recorder.onstop = () => run(async()=>{
+      practiceState.recorder = null;
+      clearTimeout(practiceState.timer);
+      practiceState.timer = null;
+      stream.getTracks().forEach(t => t.stop());
+      render();
+      const result = await request('listen', new Blob(chunks, {type:chunks[0]?.type || 'audio/webm'}));
+      const text = result.text || '';
+      if (!text.trim()) throw Error('No se distinguió ninguna palabra. Escribe tu respuesta.');
+      practiceState.draft = [practiceState.draft, text].filter(Boolean).join(' ');
+      render();
+      if ($('practice-answer')) $('practice-answer').focus();
+    }, 'Transcribiendo tu voz…');
+    recorder.start();
+    practiceState.timer = setTimeout(()=>endPracticeRecording(), 90000);
+    $('panel').querySelectorAll('button,textarea').forEach(el=>{
+      if (el.dataset.action === 'practice-mic') {
+        el.classList.add('recording');
+        el.textContent = '■ Terminar grabación';
+      } else el.disabled = true;
+    });
+  } catch (error) {
+    stream.getTracks().forEach(t => t.stop());
+    practiceState.recorder = null;
+    practiceState.timer = null;
+    throw error;
+  }
+}
 function home() {
   const focus = db.history.length ? db.history[0].focus : '';
   return `<div class="row"><h1>¿Hablamos en inglés?</h1>${button('Hablar con Sam','tutor')}</div>
@@ -1218,8 +1534,11 @@ function home() {
     ${plannerWarning()}`;
 }
 function practice() {
+  if (hashParams().get('activity')) return practiceView();
   const types = [...new Set(catalog.map(s=>s.kind))];
-  return `<h1>Practicar</h1><p>Elige una escena o prepara una situación propia con Sam.</p>
+  return `<h1>Practicar</h1><p>Elige una actividad guiada, una escena o prepara una situación propia con Sam.</p>
+    ${practiceActivityCards()}
+    <h2>Escenas y situación propia</h2><p class="sub">Usa los controles comunes de voz y texto: Grabar, escribir, Escuchar y ayuda.</p>
     <div class="card"><label for="topic">¿Qué te gustaría ensayar?</label>
     <input id="topic" maxlength="850" placeholder="Negociar el alcance de un proyecto con un cliente">
     <div class="actions">${button('Crear escena','custom','',true)}${button('Charlar con Sam','tutor')}</div></div>
@@ -2612,6 +2931,12 @@ function render() {
   if (route()==='home') { void ensureNext(); scheduleDueRefresh(); }
   else { clearTimeout(dueRefreshTimer); dueRefreshTimer = null; }
   if (route()==='recall') void ensureRecall();
+  if (route()==='practice' && hashParams().get('activity')) {
+    void ensurePractice();
+    startPracticeTimer();
+  } else {
+    stopPracticeTimer();
+  }
   if ($('filter')) $('filter').onchange = e=>{filter=e.target.value;render();};
   if ($('recall-answer')) {
     $('recall-answer').oninput = e=>{ recall.draft = e.target.value; };
@@ -2621,6 +2946,18 @@ function render() {
         $('panel').querySelector('[data-action=recall-submit]')?.click();
       }
     };
+  }
+  if ($('practice-answer')) {
+    $('practice-answer').oninput = e=>{ practiceState.draft = e.target.value; };
+    $('practice-answer').onkeydown = e=>{
+      if (e.key==='Enter' && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        $('panel').querySelector('[data-action=practice-submit]')?.click();
+      }
+    };
+  }
+  if ($('practice-correct-text')) {
+    $('practice-correct-text').oninput = e=>{ practiceState.correctionDraft = e.target.value; };
   }
   if ($('draft')) {
     $('draft').oninput = e=>{
@@ -3206,6 +3543,13 @@ async function act(action,id) {
         return tutor(plan.opener || "Let's practise a short, natural situation.",
           plan.objective || plan.reason || 'Practicar un patrón.');
       }
+      if (['reformulate', 'explain', 'quick'].includes(plan.kind)) {
+        const query = new URLSearchParams();
+        query.set('activity', plan.activity_id || plan.kind);
+        if (plan.task_id) query.set('task', plan.task_id);
+        location.hash = '#practice?' + query.toString();
+        return;
+      }
       if (plan.kind === 'free') return go('practice');
       return;
     }
@@ -3412,6 +3756,118 @@ async function act(action,id) {
       applyRecallPayload(payload);
       return render();
     }
+    case 'practice-listen':
+      if (practiceState.doc && practiceState.doc.prompt) return speak(practiceState.doc.prompt);
+      return;
+    case 'practice-mic': return practiceMic();
+    case 'practice-submit': {
+      const doc = practiceState.doc;
+      if (!doc?.id) throw Error('La actividad todavía no está lista.');
+      const field = $('practice-answer');
+      const answer = (field ? field.value : practiceState.draft || '').trim();
+      if (!answer) throw Error('Escribe o graba una respuesta.');
+      const payload = await practiceRequest({action:'answer', session_id:doc.id, answer});
+      practiceState.draft = '';
+      practiceState.showHelp = false;
+      const ok = payload.evaluation && payload.evaluation.ok;
+      notice(ok ? 'Intento guardado: cumple el objetivo.' : 'Intento guardado. Revisa la observación.');
+      return render();
+    }
+    case 'practice-retry': {
+      const doc = practiceState.doc;
+      if (!doc?.id) throw Error('La actividad todavía no está lista.');
+      await practiceRequest({action:'retry', session_id:doc.id});
+      practiceState.draft = '';
+      notice('Segundo intento listo.');
+      render();
+      $('practice-answer')?.focus();
+      return;
+    }
+    case 'practice-skip': {
+      const doc = practiceState.doc;
+      if (!doc?.id) throw Error('La actividad todavía no está lista.');
+      const payload = await practiceRequest({action:'skip', session_id:doc.id});
+      practiceState.draft = '';
+      notice('Pregunta saltada sin error.');
+      if (payload.session?.status === 'completed') notice('Actividad completada. Saltar no suma error.');
+      return render();
+    }
+    case 'practice-next': {
+      const doc = practiceState.doc;
+      if (!doc?.id) throw Error('La actividad todavía no está lista.');
+      const payload = await practiceRequest({action:'next', session_id:doc.id});
+      practiceState.draft = '';
+      notice(payload.session?.status === 'completed' ? 'Actividad completada.' : 'Siguiente pregunta.');
+      return render();
+    }
+    case 'practice-complete': {
+      const doc = practiceState.doc;
+      if (!doc?.id) throw Error('La actividad todavía no está lista.');
+      await practiceRequest({action:'complete', session_id:doc.id});
+      practiceState.draft = '';
+      notice('Actividad completada.');
+      return render();
+    }
+    case 'practice-abandon': {
+      const doc = practiceState.doc;
+      stopPracticeTimer();
+      endPracticeRecording(true);
+      silence();
+      if (doc?.id) {
+        try { await practiceRequest({action:'abandon', session_id:doc.id}); }
+        catch { /* la salida voluntaria no depende de la red */ }
+      }
+      practiceState.doc = null;
+      practiceState.loaded = null;
+      practiceState.draft = '';
+      practiceState.correcting = '';
+      practiceState.showHelp = false;
+      notice('Actividad abandonada. Temporizador y micrófono detenidos.');
+      location.hash = '#practice';
+      if (route() === 'practice' && !hashParams().get('activity')) render();
+      return;
+    }
+    case 'practice-help': {
+      const doc = practiceState.doc;
+      if (!doc?.id) throw Error('La actividad todavía no está lista.');
+      const payload = await practiceRequest({action:'help', session_id:doc.id});
+      practiceState.hint = payload.hint || '';
+      practiceState.showHelp = true;
+      return render();
+    }
+    case 'practice-prep-skip': {
+      stopPracticeTimer();
+      const node = $('practice-timer');
+      if (node) node.textContent = 'Puedes responder ya';
+      notice('Preparación interrumpida.');
+      return;
+    }
+    case 'practice-correct': {
+      const doc = practiceState.doc;
+      const attempt = doc?.attempts?.find(item => item.id === id);
+      if (!attempt) throw Error('Ese intento ya no está disponible.');
+      practiceState.correcting = id;
+      practiceState.correctionDraft = attempt.text || '';
+      render();
+      $('practice-correct-text')?.focus();
+      return;
+    }
+    case 'practice-correct-cancel':
+      practiceState.correcting = '';
+      practiceState.correctionDraft = '';
+      return render();
+    case 'practice-correct-save': {
+      const doc = practiceState.doc;
+      if (!doc?.id) throw Error('La actividad todavía no está lista.');
+      const field = $('practice-correct-text');
+      const text = (field ? field.value : practiceState.correctionDraft || '').trim();
+      if (!text) throw Error('Escribe la transcripción corregida.');
+      await practiceRequest({action:'correct', session_id:doc.id, attempt_id:id, text});
+      practiceState.correcting = '';
+      practiceState.correctionDraft = '';
+      notice('Transcripción corregida y reevaluada.');
+      return render();
+    }
     case 'edit': {
       const phrase=prompt('Expresión',c.phrase)?.trim();
       const cue=phrase && prompt('Situación',c.cue)?.trim();
@@ -3521,11 +3977,19 @@ $('view').addEventListener('toggle', e=>{
 window.onhashchange=()=>{
   endRecording(true);
   endRecallRecording(true);
+  endPracticeRecording(true);
+  stopPracticeTimer();
   if (route()!=='chat') silence();
   if (!busy) notice();
   if (route()!=='recall') {
     recall.doc = null; recall.draft = ''; recall.loaded = null;
     recall.failed = null; recall.error = '';
+  }
+  const practiceActivity = route()==='practice' ? hashParams().get('activity') : '';
+  if (!practiceActivity || (practiceState.doc && practiceState.loaded !== practiceKeyFromHash())) {
+    practiceState.doc = null; practiceState.loaded = null; practiceState.draft = '';
+    practiceState.correcting = ''; practiceState.correctionDraft = ''; practiceState.showHelp = false;
+    practiceState.failed = null; practiceState.error = ''; practiceState.hint = '';
   }
   if (route()==='progress') { progressLoadedKey = null; progressFailedKey = null; }
   if (route()==='home') invalidatePlanner();
@@ -3535,6 +3999,8 @@ window.onhashchange=()=>{
 window.onpagehide=()=>{
   endRecording(true);
   endRecallRecording(true);
+  endPracticeRecording(true);
+  stopPracticeTimer();
   silence();
   for (const source of subscriptions) source.close();
   subscriptions.clear();
