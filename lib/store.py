@@ -615,6 +615,39 @@ class StudioStore:
         except sqlite3.IntegrityError as exc:
             raise InvalidRecord(str(exc)) from exc
 
+    def ensure_card(self, data: dict) -> dict:
+        """Guarda una tarjeta sin duplicar una expresión ya existente.
+
+        La comparación normaliza espacios y mayúsculas. La escritura va en una
+        transacción ``BEGIN IMMEDIATE`` para que dos guardados seguidos no creen
+        dos filas con la misma expresión.
+        """
+        if not isinstance(data, dict):
+            raise InvalidRecord("La tarjeta debe ser un objeto.")
+        phrase = _text(data.get("phrase"), "phrase")
+        if not phrase.strip():
+            raise InvalidRecord("La tarjeta necesita una expresión.")
+        key = " ".join(phrase.split()).casefold()
+        try:
+            with self._write() as conn:
+                rows = conn.execute(
+                    "SELECT * FROM cards ORDER BY due ASC, created_at ASC, id ASC"
+                ).fetchall()
+                for row in rows:
+                    if " ".join(row["phrase"].split()).casefold() == key:
+                        return {
+                            "id": row["id"], "status": "exists",
+                            "version": row["version"], "card": dict(row),
+                        }
+                saved = self._save_card(conn, data)
+                row = self._card_row(conn, saved["id"])
+                return {
+                    "id": saved["id"], "status": saved["status"],
+                    "version": saved["version"], "card": dict(row),
+                }
+        except sqlite3.IntegrityError as exc:
+            raise InvalidRecord(str(exc)) from exc
+
     def get_card(self, card_id: str):
         with self._read() as conn:
             row = self._card_row(conn, card_id)

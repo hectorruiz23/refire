@@ -150,3 +150,40 @@ marca la copia como verificada sólo después de releer `/api/studio/state` y co
 recuentos, y no la reimporta en cada arranque. El borrado explícito deja un marcador
 `cleared` para que la copia antigua tampoco reaparezca. Ante un conflicto o una desconexión
 se muestran opciones de recuperación y se conserva el borrador.
+
+## Observaciones de las revisiones (RF-23)
+
+Cada elemento de `reviews.items` es una observación del modelo. RF-23 añade la
+lectura de decisiones y citas sin romper el contrato anterior:
+
+- `id`: identificador estable de 32 hex (`sha256("observation:<review_id>:<index>")`).
+  Se guarda en el propio item de la revisión, dentro de SQLite, junto con
+  `decision` (`open|accepted|discarded|asr_error`), `corrected` (texto corregido
+  separado de `quote`/`said`, que nunca se reescribe), `decided_at` y `edited_at`.
+- `GET /api/studio/state` mantiene `items` tal cual y añade `observations` a cada
+  revisión (`history` y `pending`) con `original`, `corrected`, `decision`,
+  `status` (`valid|needs_review|ambiguous|invalid`), `valid`, `included` y
+  `citation` (`turn`, `previous`, `content`, `legacy`, `ambiguous`, `reason`,
+  `candidates`). Las revisiones antiguas sin id de turno se resuelven buscando
+  la cita en los turnos del alumno; si aparece en varios se marcan ambiguas y no
+  alimentan métricas.
+- `POST /api/studio/observation`: cuerpo `{"id": "<id observación>", "action":
+  "accept|discard|undo|recognition_error|correct", "corrected": "..."}` (también
+  acepta `decision` como alias de `action` y `expected_version` de la revisión).
+  `correct` guarda `corrected`, deja `quote`/`said` intactos y marca la cita como
+  `needs_review` hasta que el alumno vuelve a aceptarla o descartarla. Solo se
+  modifica esa revisión; las demás conservan versión y contenido. Errores:
+  `404 observation_not_found`, `422 invalid_observation`, `422 invalid_correction`
+  y `409 version_conflict`.
+- `GET /api/studio/evidence`: devuelve `observations` incluidas en las métricas y
+  `profile` (`total`, `by_category`, `phrases`). Solo entran citas válidas y
+  vigentes (`status = valid`) con `decision` `open` o `accepted`; las `discarded`,
+  `asr_error`, ambiguas, inválidas y pendientes de revisar quedan en `excluded`.
+- `POST /api/studio/card`: `{"phrase", "cue"}` guarda una expresión en Mi inglés
+  de forma idempotente (ignora mayúsculas y espacios repetidos) y devuelve la
+  tarjeta existente si ya estaba (`duplicate = true`). Un error de escritura no
+  toca la revisión ni la sugerencia.
+
+Las ediciones del diálogo de la sesión que borran la cita de un turno invalidan
+la observación afectada hasta revisarla de nuevo; las citas de otras revisiones
+no cambian.
