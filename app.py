@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from lib import (  # noqa: E402
     agent, audio, coach, config, oral_reference, reviews, session, shadow,
-    shadow_youtube, speech, srs, store, studio, talk, text, vault,
+    shadow_youtube, speech, srs, store, studio, talk, text, transfer, vault,
 )
 
 MAX_BODY = 4 * 1024 * 1024
@@ -212,6 +212,29 @@ class Handler(BaseHTTPRequestHandler):
                         new=new_flag,
                     )
                 return self._json(200, {"ok": True, **payload})
+            if path in ("/api/studio/transfer", "/api/studio/attempts",
+                        "/api/studio/review-links", "/api/studio/review_attempts",
+                        "/api/studio/transfer-practice", "/api/studio/second-attempt",
+                        "/api/studio/links", "/api/studio/practice/transfer"):
+                query = parse_qs(urlparse(self.path).query)
+                def _transfer_param(*names):
+                    for name in names:
+                        values = query.get(name)
+                        if values and values[0] != "":
+                            return values[0]
+                    return None
+                with store.open_studio() as studio_store:
+                    payload = studio.transfer_payload(
+                        studio_store,
+                        review_id=_transfer_param("review_id", "review", "original_review_id",
+                                                  "source_review_id", "from_review"),
+                        session_id=_transfer_param("session_id", "original_session_id",
+                                                   "session"),
+                        attempt_id=_transfer_param("attempt_id", "attempt", "transfer_id",
+                                                   "link_id", "id"),
+                        kind=_transfer_param("kind", "type", "tipo"),
+                    )
+                return self._json(200, payload)
             if path in ("/api/studio/next", "/api/studio/planner",
                         "/api/studio/practice/next", "/api/studio/recommendation"):
                 query = parse_qs(urlparse(self.path).query)
@@ -289,9 +312,14 @@ class Handler(BaseHTTPRequestHandler):
                         to_date=_progress_param("to", "hasta"),
                     )
                     oral_doc = studio.oral_reference_payload(studio_store)
+                    transfer_doc = studio.transfer_payload(studio_store)
                 return self._json(200, {"ok": True, "progress": payload,
                                         "evolution": payload,
-                                        "oral_reference": oral_doc, **payload})
+                                        "oral_reference": oral_doc,
+                                        "transfer": transfer_doc,
+                                        "transfers": transfer_doc.get("transfers", []),
+                                        "second_attempts": transfer_doc.get("second_attempts", []),
+                                        **payload})
             if path in ("/api/studio/fluency", "/api/studio/speech/fluency"):
                 query = parse_qs(urlparse(self.path).query)
                 def _fluency_param(*names):
@@ -416,6 +444,8 @@ class Handler(BaseHTTPRequestHandler):
         except studio.StudioError as exc:
             return self._error(exc.status, exc.code, exc.detail)
         except oral_reference.OralReferenceError as exc:
+            return self._error(exc.status, exc.code, exc.detail, **exc.extra)
+        except transfer.TransferError as exc:
             return self._error(exc.status, exc.code, exc.detail, **exc.extra)
         except store.VersionConflict as exc:
             return self._error(409, exc.code, str(exc), entity=exc.entity, key=exc.key,
@@ -551,6 +581,22 @@ class Handler(BaseHTTPRequestHandler):
                 with store.open_studio() as studio_store:
                     payload = studio.handle_practice(studio_store, body)
                 return self._json(200, {"ok": True, **payload})
+            if path in ("/api/studio/transfer", "/api/studio/attempts",
+                        "/api/studio/review-links", "/api/studio/review_attempts",
+                        "/api/studio/transfer-practice", "/api/studio/second-attempt",
+                        "/api/studio/links", "/api/studio/practice/transfer") or (
+                path.startswith("/api/studio/transfer/")
+                and len(path.rsplit("/", 1)[-1]) <= 40
+            ):
+                body = self._json_body()
+                if path.startswith("/api/studio/transfer/"):
+                    suffix = path.rsplit("/", 1)[-1]
+                    if suffix and "action" not in body:
+                        body = dict(body)
+                        body["action"] = suffix
+                with store.open_studio() as studio_store:
+                    payload = studio.handle_transfer(studio_store, body)
+                return self._json(200, {"ok": True, **payload})
 
             if path == "/api/scenario":
                 data = self._json_body()
@@ -561,6 +607,8 @@ class Handler(BaseHTTPRequestHandler):
                     difficulty=data.get("difficulty") or "B2",
                     focus=focus,
                     minutes=data.get("minutes") or 10,
+                    target=data.get("target") or data.get("expression") or data.get("phrase"),
+                    alternatives=data.get("alternatives") or data.get("valid_alternatives"),
                 )
                 return self._json(200, out)
 
@@ -616,6 +664,8 @@ class Handler(BaseHTTPRequestHandler):
         except studio.StudioError as exc:
             return self._error(exc.status, exc.code, exc.detail)
         except oral_reference.OralReferenceError as exc:
+            return self._error(exc.status, exc.code, exc.detail, **exc.extra)
+        except transfer.TransferError as exc:
             return self._error(exc.status, exc.code, exc.detail, **exc.extra)
         except store.VersionConflict as exc:
             return self._error(409, exc.code, str(exc), entity=exc.entity, key=exc.key,

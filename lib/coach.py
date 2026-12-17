@@ -406,13 +406,36 @@ def handle(action, data):
     if action == "voice":
         return audio(phrase=field(data, "text", 3000))
     if action == "scene":
+        topic = field(data, "topic")
+        target = data.get("target") or data.get("expression") or data.get("phrase") or ""
+        if not isinstance(target, str):
+            target = ""
+        target = target.strip()[:300]
+        alternatives = data.get("alternatives") or data.get("valid_alternatives") or []
+        payload = topic
+        if target:
+            payload = {"topic": topic, "target_expression": target,
+                       "alternatives": alternatives}
         obj = structured('Create a realistic B2-C1 spoken roleplay for the requested topic. '
                          'Return {"title":"short English title","goal":"learner task in Spanish",'
                          '"role":"English second person instructions for AI character with name and motive only",'
                          '"opener":"their first spoken English line","hint":"helpful English chunk"}. '
-                         'If a target is given elicit it indirectly in a new setting. Never say it in the opener.',
-                         field(data, "topic"), model)
-        return {k: field(obj, k) for k in ("title", "goal", "role", "opener", "hint")}
+                         'If a target is given elicit it indirectly in a new setting. Never write the target '
+                         'expression or its alternatives in any visible field or in the opener.',
+                         payload, model)
+        result = {k: field(obj, k) for k in ("title", "goal", "role", "opener", "hint")}
+        if target:
+            from . import transfer
+            if transfer.detect_solution_reveal(result, target, alternatives)["reveals"]:
+                card = transfer.safe_card(
+                    target, data.get("function") or data.get("goal"),
+                    alternatives=alternatives,
+                )
+                result = {k: card.get(k, "") for k in ("title", "goal", "role", "opener", "hint")}
+                result["safe_prompt"] = card.get("prompt", "")
+                result["revealed_solution"] = True
+                result["warning"] = "scenario_reveals_solution"
+        return result
     if action not in ("reply", "review", "help"):
         raise Problem("unknown_action", "Acción desconocida.", 404)
     lines = data.get("lines")

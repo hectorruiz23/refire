@@ -11,7 +11,7 @@ import json
 import time
 from collections import OrderedDict
 
-from . import evidence, observations, oral_reference, planner, practice, progress, recall, recurrence, store
+from . import evidence, observations, oral_reference, planner, practice, progress, recall, recurrence, store, transfer
 
 MAX_TEXT = 4000
 MAX_LONG_TEXT = 10000
@@ -153,6 +153,20 @@ def handle_practice(store_obj, body) -> dict:
         return practice.handle(store_obj, body)
     except practice.PracticeError as exc:
         raise _practice_exception(exc) from exc
+
+
+def transfer_payload(store_obj, *, review_id=None, session_id=None, attempt_id=None,
+                     kind=None) -> dict:
+    """Segundo intento y transferencia enlazados a una revisión (RF-31)."""
+    return transfer.payload(
+        store_obj, review_id=review_id, session_id=session_id,
+        attempt_id=attempt_id, kind=kind,
+    )
+
+
+def handle_transfer(store_obj, body, generator=None) -> dict:
+    """Acciones de segundo intento y transferencia (RF-31)."""
+    return transfer.handle(store_obj, body, generator=generator)
 
 
 def _now_ms() -> int:
@@ -1157,6 +1171,8 @@ def state_payload(store_obj) -> dict:
             # ``items`` se conserva tal cual (contrato anterior); ``observations``
             # añade la lectura de citas y decisiones de RF-23.
             review["observations"] = observations.decorate_review(review)
+    # RF-31: enlaza cada revisión con su segundo intento y su transferencia.
+    transfer_doc = transfer.decorate_state(store_obj, state)
     by_card, all_evidence = _evidence_by_card(store_obj)
     cards = state.get("cards") or []
     if cards or all_evidence:
@@ -1219,7 +1235,12 @@ def state_payload(store_obj) -> dict:
             "progress": evolution, "evolution": evolution,
             "planner": next_practice, "next": next_practice,
             "fluency": evolution.get("fluency"),
-            "oral_reference": oral_reference.payload(store_obj)}
+            "oral_reference": oral_reference.payload(store_obj),
+            "transfer": transfer_doc,
+            "transfers": transfer_doc.get("transfers", []),
+            "second_attempts": transfer_doc.get("second_attempts", []),
+            "attempts": transfer_doc.get("attempts", []),
+            "review_links": transfer_doc.get("review_links", {})}
 
 
 def _incoming_sessions(state):

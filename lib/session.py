@@ -14,7 +14,7 @@ import re
 from datetime import date, datetime
 from pathlib import Path
 
-from . import agent, config, patterns, prompts, srs, text, vault, yamlmini
+from . import agent, config, patterns, prompts, srs, text, transfer, vault, yamlmini
 
 __all__ = [
     "ReportInvalid",
@@ -913,9 +913,12 @@ def _as_bullets(value, empty="—"):
     return "\n".join("- " + i for i in items) if items else empty
 
 
-def scenario(difficulty="B2", focus=None, minutes=10) -> dict:
+def scenario(difficulty="B2", focus=None, minutes=10, target=None,
+             alternatives=None) -> dict:
     focus = [str(f) for f in (focus or []) if f]
     difficulty = (difficulty or "B2").upper()
+    hidden_target = target if isinstance(target, str) and target.strip() else ""
+    hidden_alternatives = transfer._clean_alternatives(alternatives or [])
     warnings = []
     recent = _recent_scenarios()
     family = pick_family(recent)
@@ -931,6 +934,13 @@ def scenario(difficulty="B2", focus=None, minutes=10) -> dict:
                 "AVOID": avoid or "(ninguno todavía)",
             },
         )
+        if hidden_target:
+            prompt += (
+                "\nHIDDEN TARGET EXPRESSION (elicit it indirectly in the new setting; "
+                "never write it or its alternatives in scenario, roles, brief, ammo, "
+                "objections, useful or opener): %s\nHIDDEN ALTERNATIVES: %s\n"
+                % (hidden_target, ", ".join(hidden_alternatives) or "(ninguna)")
+            )
         parsed = agent.extract_json(agent.call_agent(prompt))
         if not isinstance(parsed, dict):
             raise agent.AgentError("sin objeto JSON")
@@ -961,6 +971,28 @@ def scenario(difficulty="B2", focus=None, minutes=10) -> dict:
         data = _fallback_scenario(difficulty, focus, family)
         warnings.append("scenario_fallback")
         warnings.append(str(exc)[:200])
+
+    if hidden_target:
+        reveal = transfer.detect_solution_reveal(data, hidden_target, hidden_alternatives)
+        if reveal["reveals"]:
+            card = transfer.safe_card(
+                hidden_target, " ".join(focus), alternatives=hidden_alternatives,
+            )
+            data = {
+                "scenario": card.get("situation", ""),
+                "you_play": card.get("role", ""),
+                "i_play": "the learner who has to respond in this situation",
+                "brief": card.get("brief") or {
+                    "situation": card.get("situation", ""),
+                    "my_position": card.get("goal", ""),
+                    "stake": "",
+                },
+                "ammo": card.get("ammo") or [],
+                "objections": card.get("objections") or [],
+                "useful": card.get("useful") or [],
+                "opener": card.get("opener", ""),
+            }
+            warnings.append("scenario_reveals_solution")
 
     _remember_scenario(family, data)
 

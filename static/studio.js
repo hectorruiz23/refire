@@ -313,7 +313,20 @@ function reviewToLocal(review) {
     observations: Array.isArray(review.observations) ? review.observations : [],
     dialogue: Array.isArray(review.dialogue) ? review.dialogue : [],
     kind: review.kind || '', goal: review.goal || '', error: review.error_detail || null,
-    error_code: review.error_code || null, job: review.job || null
+    error_code: review.error_code || null, job: review.job || null,
+    links: review.links || review.transfer_links || null,
+    transfer_links: review.transfer_links || review.links || null,
+    attempts: Array.isArray(review.attempts) ? review.attempts : [],
+    second_attempt: review.second_attempt || null,
+    second_attempts: Array.isArray(review.second_attempts) ? review.second_attempts : [],
+    transfer: review.transfer || null,
+    transfers: Array.isArray(review.transfers) ? review.transfers : [],
+    comparison: review.comparison || null,
+    original_reference: review.original_reference || null,
+    original_review_id: review.original_review_id || null,
+    original_session_id: review.original_session_id || null,
+    origin_attempt_id: review.origin_attempt_id || null,
+    origin_kind: review.origin_kind || null
   };
 }
 function pendingToLocal(review) {
@@ -1695,19 +1708,123 @@ function observationCard(r, c, i) {
     </div>
   </div>`;
 }
+function transferAidText(view) {
+  if (!view) return 'Sin datos';
+  const aid = view.aid || {};
+  const used = !!(view.hint_used || view.used_hint || aid.used || aid.hint_used);
+  if (!used) return 'Sin pista';
+  const level = Number(view.max_clue ?? aid.max_clue ?? 0);
+  if (aid.label) return aid.label;
+  if (level > 0) return clueLabel(level);
+  return 'Con ayuda';
+}
+function transferResultText(view) {
+  if (!view) return 'Sin datos';
+  const result = view.communicative_result || (view.result && view.result.communicative_result) || '';
+  if (view.accepted_alternative || view.used_alternative) return 'Logrado con alternativa válida';
+  if (result === 'achieved') {
+    if (view.spontaneous) return 'Logrado sin pista (uso espontáneo)';
+    if (view.assisted) return 'Logrado con pista (uso asistido)';
+    return 'Logrado';
+  }
+  const labels = {
+    no_opportunity: 'Sin oportunidad en esta situación',
+    not_achieved: 'La función no aparece en la respuesta',
+    no_response: 'Sin respuesta',
+    insufficient_evidence: 'Evidencia insuficiente',
+    pending: 'Pendiente de respuesta'
+  };
+  return labels[result] || result || 'Pendiente de respuesta';
+}
+function transferSideCard(label, view, extra = '') {
+  const quote = view && view.quote ? `<p class="context transfer-quote" lang="en">${esc(view.quote)}</p>`
+    : '<p class="sub">Sin cita todavía.</p>';
+  return `<article class="transfer-side" data-attempt="${esc(view?.id || '')}">
+    <div class="planner-head"><h4>${esc(label)}</h4>${extra}</div>
+    ${quote}
+    <p><small><b>Ayuda utilizada:</b> ${esc(transferAidText(view))} · <b>Resultado comunicativo:</b> ${esc(transferResultText(view))}</small></p>
+  </article>`;
+}
+function transferAttemptCard(r, attempt) {
+  if (!attempt || typeof attempt !== 'object') return '';
+  const card = attempt.card && typeof attempt.card === 'object' ? attempt.card : attempt;
+  const status = attempt.status || 'ready';
+  const failed = status === 'failed';
+  const completed = status === 'completed';
+  const labels = {ready:'Propuesta', completed:'Respondida', failed:'Falló la generación', abandoned:'Abandonada'};
+  const title = attempt.title || card.title || 'Nueva situación';
+  const situation = attempt.situation || card.situation || attempt.prompt || card.prompt || '';
+  const goal = attempt.goal || card.goal || '';
+  const opener = attempt.opener || card.opener || '';
+  const revealed = !!(attempt.revealed_solution || attempt.reveals_solution || attempt.opener_reveals);
+  const safePrompt = attempt.safe_prompt || attempt.alternative_prompt || '';
+  const attemptId = attempt.id || '';
+  const originalId = attempt.original_review_id || r.reviewId || r.id || '';
+  const statusClass = failed ? 'badge-discarded' : completed ? 'badge-accepted' : 'badge-pending';
+  let body = '';
+  if (failed) {
+    body = `<p class="observation-warning transfer-failed-warning" role="status">No se pudo generar la nueva situación. La revisión original sigue disponible.</p>
+      <p class="sub">${esc(attempt.error_detail || attempt.error_code || 'Fallo de generación')}</p>`;
+  } else {
+    body = `<h4>${esc(title)}</h4>
+      ${situation ? `<p class="transfer-situation" lang="en">${esc(situation)}</p>` : ''}
+      ${goal ? `<p><b>Objetivo:</b> ${esc(goal)}</p>` : ''}
+      ${opener ? `<p class="sub"><b>Apertura:</b> <span lang="en">${esc(opener)}</span></p>` : ''}
+      ${revealed ? `<p class="observation-warning transfer-reveal-warning" role="status">El escenario generado revelaba la solución; se ofrece otra consigna segura.</p>
+        ${safePrompt ? `<p class="transfer-safe-prompt"><b>Consigna segura:</b> <span lang="en">${esc(safePrompt)}</span></p>` : ''}` : ''}
+      ${completed && attempt.quote ? `<p class="context transfer-quote" lang="en">${esc(attempt.quote)}</p>
+        <p><small><b>Ayuda utilizada:</b> ${esc(transferAidText(attempt))} · <b>Resultado comunicativo:</b> ${esc(transferResultText(attempt))}</small></p>` : ''}`;
+  }
+  const actions = [];
+  if (failed) actions.push(button('Reintentar generación','transfer-retry',originalId,true));
+  else {
+    if (status === 'ready' && !attempt.session_id) actions.push(button('Empezar transferencia','transfer-start',attemptId,true));
+    if (status !== 'abandoned') actions.push(button('Otra consigna segura','transfer-safe',attemptId));
+  }
+  return `<article class="card transfer-attempt${failed ? ' transfer-failed' : ''}" data-attempt="${esc(attemptId)}" data-status="${esc(status)}">
+    <div class="planner-head">${tag('Transferencia')}<span class="badge ${statusClass}">${esc(labels[status] || status)}</span></div>
+    ${body}
+    <p class="sub transfer-refs">Revisión original: <code>${esc(String(originalId).slice(0,8))}</code> · Intento: <code>${esc(String(attemptId).slice(0,8))}</code></p>
+    ${actions.length ? '<div class="actions">' + actions.join('') + '</div>' : ''}
+  </article>`;
+}
+function reviewComparisonHtml(r) {
+  const links = r.links || {};
+  const comp = r.comparison && typeof r.comparison === 'object' ? r.comparison
+    : {first_attempt: r.original_reference, second_attempt: r.second_attempt, transfer: r.transfer};
+  const first = comp.first_attempt || r.original_reference || null;
+  const second = comp.second_attempt || r.second_attempt || null;
+  const transfer = r.transfer || comp.transfer || null;
+  const secondLabel = second ? tag('Segundo intento') : '';
+  const firstBlock = transferSideCard('Primer intento', first, first ? tag('Revisión original') : '');
+  const secondBlock = second
+    ? transferSideCard('Segundo intento', second, secondLabel)
+    : `<article class="transfer-side transfer-side-empty"><div class="planner-head"><h4>Segundo intento</h4></div>
+       <p class="sub">Conserva el objetivo y el contexto originales. Todavía no hay respuesta.</p></article>`;
+  const linked = [links.original_review_id, links.second_attempt_id, links.transfer_id].filter(Boolean);
+  return `<section class="transfer-comparison" aria-label="Comparación de intentos y transferencia">
+    <h2>Segundo intento y transferencia</h2>
+    <p class="sub">Citas lado a lado, ayuda utilizada y resultado comunicativo. La transferencia conserva la función comunicativa y cambia interlocutor o situación.</p>
+    <div class="transfer-side-by-side">${firstBlock}${secondBlock}</div>
+    ${transferAttemptCard(r, transfer)}
+    ${linked.length ? `<p class="sub transfer-links">Referencias enlazadas: ${linked.map(id => '<code>' + esc(String(id).slice(0,8)) + '</code>').join(' ↔ ')}</p>` : ''}
+  </section>`;
+}
 function review(r) {
   const dialogue = Array.isArray(r.dialogue) ? r.dialogue : [];
   const hasTarget = turnTarget && r.session === turnTarget.session;
+  const reviewId = r.reviewId || r.id;
   const lines = dialogue.map((line,i)=>{
     const selected = hasTarget && turnTarget.turn === i;
     return '<p class="'+(selected?'turn-target':'')+'" data-session="'+esc(r.session)+'" data-turn="'+i+'"><b>'+(i%2?'Tú':'Interlocutor')+'</b> · <span lang="en">'+esc(line)+'</span></p>';
   }).join('');
-  return `<article class="card">${tag(when(r.time)+' · '+r.turns+' turnos · '+r.aids+' ayudas')}
+  return `<article class="card" data-review="${esc(reviewId)}">${tag(when(r.time)+' · '+r.turns+' turnos · '+r.aids+' ayudas')}
     <h3>${esc(r.title)}</h3>${r.model?tag(modelLabel(r.model)):""}<p>${esc(r.strength)}</p>
     ${(r.items || []).map((c,i)=>observationCard(r,c,i)).join('')}
     ${dialogue.length ? '<details'+(hasTarget?' open':'')+'><summary>Ver conversación ('+dialogue.length+' intervenciones)</summary><div class="dialogue review-dialogue">'+lines+'</div></details>' : ''}
     <p><b>Próximo objetivo</b> · ${esc(r.focus)}</p><p>${esc(r.next)}</p>
-    <div class="actions">${button('Segundo intento','retry',r.time,true)}${button('Nueva situación','transfer',r.time)}</div></article>`;
+    ${reviewComparisonHtml(r)}
+    <div class="actions">${button('Segundo intento','second-attempt',reviewId,true)}${button('Nueva situación','transfer-scene',reviewId)}</div></article>`;
 }
 const evidenceKindLabels = {
   recognition: 'Reconocimiento declarado', assisted: 'Uso asistido',
@@ -3626,8 +3743,63 @@ async function act(action,id) {
       void submitReview(job);
       return;
     }
-    case 'retry': return tutor(r.next,r.focus);
-    case 'transfer': return custom('New context to practise '+r.focus+' Target: '+r.items.map(i=>i.phrase).filter(Boolean).join(', '));
+    case 'second-attempt': {
+      const review = db.history.find(item => (item.reviewId || item.id) === id || item.id === id);
+      if (!review) throw Error('La revisión ya no está disponible.');
+      await fetchJson('/api/studio/transfer', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({action:'second_attempt', review_id: review.reviewId || review.id})
+      });
+      const fresh = await getServerState();
+      applyServer(fresh);
+      go('chat');
+      notice('Segundo intento listo: conserva el objetivo y el contexto.');
+      return;
+    }
+    case 'transfer-scene':
+    case 'transfer-retry': {
+      const payload = id.startsWith('transfer::')
+        ? {action:'retry', attempt_id: id.slice('transfer::'.length)}
+        : {action: action === 'transfer-retry' ? 'retry' : 'transfer', review_id: id};
+      try {
+        await fetchJson('/api/studio/transfer', {
+          method:'POST', headers:{'Content-Type':'application/json'},
+          body:JSON.stringify(payload)
+        });
+        const fresh = await getServerState();
+        applyReviewSlice(fresh);
+        render();
+        notice(action === 'transfer-retry'
+          ? 'Transferencia reintentada sin duplicar el intento.'
+          : 'Nueva situación propuesta. La expresión queda fuera de la ficha y de la apertura.');
+      } catch (error) {
+        try { const fresh = await getServerState(); applyReviewSlice(fresh); render(); } catch { /* conserva la revisión */ }
+        throw error;
+      }
+      return;
+    }
+    case 'transfer-safe': {
+      const result = await fetchJson('/api/studio/transfer', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({action:'safe_prompt', attempt_id: id})
+      });
+      const fresh = await getServerState();
+      applyReviewSlice(fresh);
+      render();
+      notice('Otra consigna segura propuesta.');
+      return result;
+    }
+    case 'transfer-start': {
+      await fetchJson('/api/studio/transfer', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({action:'start', attempt_id: id})
+      });
+      const fresh = await getServerState();
+      applyServer(fresh);
+      go('chat');
+      notice('Transferencia lista: misma función comunicativa en una situación nueva.');
+      return;
+    }
     case 'keep': return addCard(r.items[index].phrase,r.items[index].cue);
     case 'add': return addCard($('phrase').value.trim(),$('cue').value.trim(),$('alternatives')?.value || '');
     case 'evidence-new': editingEvidence='new::'+id; return render();

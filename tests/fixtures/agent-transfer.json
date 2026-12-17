@@ -1,0 +1,20 @@
+{
+  "title": "Change a restaurant reservation",
+  "situation": "You are calling a restaurant to change tomorrow's booking. They say the new time is not available and offer a much later slot.",
+  "goal": "Consigue otro horario razonable sin aceptar el primero que te ofrecen.",
+  "role": "You play the restaurant host on the phone. You are polite but say the requested time is full and offer a later one.",
+  "opener": "Good evening, thanks for calling. How can I help you tonight?",
+  "hint": "Explica qué necesitas y por qué la opción que te ofrecen no te sirve.",
+  "ammo": [
+    "Tomorrow is a family dinner and the booking is for eight people.",
+    "A very late slot does not work for the group."
+  ],
+  "objections": [
+    "I'm afraid the time you want is completely full.",
+    "The only table we have left is much later."
+  ],
+  "useful": [
+    "I was hoping to...",
+    "That doesn't really work for us because..."
+  ]
+}

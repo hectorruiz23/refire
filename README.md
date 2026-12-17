@@ -84,7 +84,16 @@ sin palabras indica términos prohibidos y los comprueba como palabras completas
 propone preguntas independientes en modo breve con preparación opcional y opción de
 saltar, que no suma error. Cada intento deja una observación, admite segundo intento y
 salida voluntaria; al abandonar se detienen el temporizador y el micrófono. Las tres
-aparecen también en el planificador.
+aparecen también en el planificador. En Progreso cada revisión enlaza por id un segundo
+intento (mismo objetivo y contexto, con sesión nueva para responder otra vez) y una
+transferencia (misma función comunicativa en otro interlocutor o situación). La
+transferencia pasa la expresión al generador de escenarios pero la mantiene fuera de la
+ficha visible y de la apertura; si el escenario la revela se ofrece otra consigna segura.
+La comparación muestra las citas lado a lado, la ayuda utilizada y el resultado
+comunicativo, separa uso asistido de espontáneo (solo con evidencia suficiente), acepta
+alternativas válidas y marca la ausencia de oportunidad sin concluir olvido. Si falla la
+generación, la revisión original sigue disponible y se puede reintentar sin duplicar
+intentos.
 
 El estudio guarda tus conversaciones, revisiones, expresiones y preferencias en SQLite
 (`REFIRE_DATA/studio.sqlite3`), dentro del equipo. Al abrir la app por primera vez en un
@@ -244,6 +253,8 @@ Todo JSON UTF-8. Errores: `{"ok": false, "error": "<código>", "detail": "..."}`
 | GET | `/api/tts` | `?text=` → WAV leído en inglés |
 | GET | `/api/studio/practice` | catálogo y sesión de las actividades guiadas; `?activity=…&task=…&session_id=…&now=…` |
 | POST | `/api/studio/practice` | `{action: start\|answer\|retry\|skip\|next\|correct\|help\|complete\|abandon, session_id, …}` |
+| GET | `/api/studio/transfer` | segundo intento y transferencia enlazados; `?review_id=…&session_id=…&attempt_id=…&kind=…` |
+| POST | `/api/studio/transfer` | `{action: second_attempt\|transfer\|retry\|start\|answer\|help\|complete\|abandon\|safe_prompt\|correct, review_id/attempt_id, …}` |
 
 `static/` se sirve tal cual si existe (`/`, `/app.js`, `/static/…`). Sin `static/index.html`,
 `GET /` devuelve 404 y la API sigue funcionando.
@@ -276,6 +287,7 @@ lib/planner_policy.py  política de prioridad, duraciones y desempates de RF-27
 lib/oral_reference.py  referencia oral inicial, repetición y comparación (RF-36/RF-37)
 lib/recall.py          recuperación con pistas graduadas y calendario de Mi inglés (RF-29)
 lib/practice.py        reformular, explicar sin palabras y rápidas con evaluación local (RF-30)
+lib/transfer.py        segundo intento y transferencia enlazados a una revisión (RF-31)
 lib/audio.py           multipart + faster-whisper opcional + pausas en WAV
 lib/speech.py          medición local del habla: voz, pausas y ritmo (docs/speech-metrics.md)
 lib/shadow.py          banco de frases, tomas y llamada al analizador (curvas)
