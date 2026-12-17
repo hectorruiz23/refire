@@ -697,3 +697,63 @@ modelo ni la consigna) para no mezclarlas.
   7 min), campo `activities` en el documento y botones en Hoy y Practicar; se
   completan por teclado con Enter y se pueden corregir antes de enviar o desde el
   intento guardado.
+
+## Segundo intento y transferencia (RF-31)
+
+`lib/transfer.py` enlaza una revisión original con un **segundo intento** y una
+**transferencia** mediante ids estables. La revisión original no se modifica ni
+se oculta: si falla la generación del escenario, sigue disponible y el intento
+fallido se puede reintentar reutilizando su id.
+
+- **Segundo intento**: conserva `goal`, `title`, `kind`, `role`, `tutor`,
+  `target`, `hint` y la apertura de la sesión original, crea una sesión nueva
+  enlazada (`original_review_id`, `original_session_id`, `session_id`,
+  `previous_attempt_id`, `pair_id`) y permite responder otra vez. No genera
+  escenario nuevo.
+- **Transferencia**: conserva la función comunicativa (`function`, p. ej.
+  `push_back`) y cambia interlocutor o situación. La expresión objetivo y sus
+  alternativas viajan solo al generador (`target`, `alternatives`,
+  `prompts/transfer.md` o doble en tests) y nunca aparecen en `card`, `title`,
+  `situation`, `goal`, `role`, `opener`, `hint` ni en el resto de la respuesta
+  pública de la propuesta. Si la ficha o la apertura revelan la respuesta,
+  `revealed_solution`/`reveals_solution`/`opener_reveals` lo marcan, se propone
+  `safe_prompt`/`safe_card` (y `POST action: safe_prompt` rota consignas
+  seguras). `start` crea una sesión `Transferencia` con la apertura segura.
+- **Comparación y evaluación local**: `comparison` y `review.links` muestran
+  citas lado a lado, `aid`/`hint_used`/`max_clue`/`aids` y
+  `communicative_result` (`achieved`, `valid_alternative`, `no_opportunity`,
+  `not_achieved`, `no_response`, `insufficient_evidence`). Una alternativa
+  válida se acepta como reconocimiento (`origin: valid_alternative`,
+  `used_expression: false`, sin uso espontáneo); la falta de oportunidad se
+  marca (`opportunity: false`, `no_opportunity: true`, `forgotten: false`,
+  `conclusion: no_opportunity`) y no guarda evidencia negativa. El uso con
+  pista queda `assisted` y sin pista `spontaneous` solo con evidencia
+  suficiente (palabras completas del alumno, sin pista, sin copiar la apertura
+  y con contexto); ambos se guardan separados y, si existe tarjeta en Mi
+  inglés, también en `evidence` con id determinista.
+- **Persistencia**: la tabla `transfer_attempts` (`id`, `review_id`,
+  `original_session_id`, `kind` `second_attempt|transfer`, `status`
+  `ready|completed|failed|abandoned`, `session_id`, `data` JSON, `created_at`,
+  `updated_at`, `version`) se crea al abrir bases anteriores sin subir
+  `SCHEMA_VERSION`. Los ids deterministas por revisión/tipo/expresión hacen que
+  reintentar una generación fallida no duplique intentos. `GET
+  /api/studio/state` y `GET /api/studio/progress` añaden la decoración
+  `links`/`comparison`/`second_attempt`/`transfer` a cada revisión y el
+  documento raíz `transfer`; `GET /api/studio/transfer` (alias
+  `/api/studio/attempts`, `/api/studio/review-links`, etc.) lo devuelve
+  filtrado por `review_id`, `session_id`, `attempt_id` o `kind`.
+- **HTTP**: `POST /api/studio/transfer` acepta `action:
+  second_attempt|transfer|retry|start|answer|help|complete|abandon|safe_prompt|correct`
+  (y alias en castellano), `review_id`, `attempt_id`, `answer`/`text`,
+  `alternatives`, `hint_used`/`max_clue`/`aids`, `opportunity` y `now` (ms o
+  ISO). Una generación fallida responde `502 generation_failed` con el intento
+  `failed` y `retry_available: true`; reintentar `retry` o repetir `transfer`
+  actualiza el mismo id. Errores: `422 invalid_transfer`, `404
+  review_not_found`, `404 transfer_not_found` y `400 invalid_query`.
+- **Interfaz**: Progreso muestra la comparación lado a lado (cita, ayuda
+  utilizada y resultado comunicativo), la tarjeta de transferencia sin la
+  expresión en la ficha ni la apertura, avisos de solución revelada, «Otra
+  consigna segura», «Empezar transferencia» y «Reintentar generación» sin
+  duplicar intentos. `lib/coach.py` y `lib/session.py` aceptan también un
+  `target` opcional oculto para sus generadores de escenario y lo mantienen
+  fuera de ficha y apertura.

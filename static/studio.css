@@ -272,3 +272,20 @@ meter::-webkit-meter-optimum-value{background:var(--accent)}
 @media(max-width:720px){.practice-answer-card .actions button,.practice-answer-card .actions .button,
 .practice-prompt-card .actions button,.practice-prompt-card .actions .button{flex:1 1 auto;text-align:center}
 .practice-prompt{font-size:18px}}
+
+.transfer-comparison{border-color:var(--accent);background:#fdfcff;margin:18px 0 8px;border-radius:18px;padding:18px;border:1px solid var(--accent)}
+.transfer-comparison h2{margin:0 0 6px;font-size:22px}
+.transfer-side-by-side{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(280px,100%),1fr));gap:12px;margin:12px 0}
+.transfer-side{margin:0;background:white;border-color:#dcd8ea;border-radius:16px;padding:16px;border:1px solid #dcd8ea}
+.transfer-side h4{margin:0;font-size:17px}
+.transfer-side-empty{border-style:dashed}
+.transfer-quote{border-left:3px solid var(--accent);padding-left:12px;font-style:italic}
+.transfer-attempt{margin:12px 0;background:white;border-color:#dcd8ea}
+.transfer-attempt h4{margin:4px 0 8px;font-size:18px}
+.transfer-situation{background:var(--paper);border-left:3px solid var(--accent);padding:8px 12px;border-radius:8px}
+.transfer-reveal-warning,.transfer-failed-warning{margin:8px 0}
+.transfer-safe-prompt{background:#f7f5ff;border-left:3px solid var(--lilac);padding:8px 12px;border-radius:8px}
+.transfer-failed{border-color:#9e3046;background:#fff7f8}
+.transfer-refs,.transfer-links{margin:8px 0 0}
+.transfer-attempt .actions{margin-top:12px}
+@media(max-width:720px){.transfer-comparison{padding:12px}.transfer-side-by-side{grid-template-columns:1fr}.transfer-attempt .actions button{flex:1 1 auto;text-align:center}}

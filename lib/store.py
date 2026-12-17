@@ -538,6 +538,27 @@ class StudioStore:
                 "CREATE INDEX IF NOT EXISTS idx_practice_sessions_activity "
                 "ON practice_sessions(activity, status, updated_at DESC)"
             )
+            # RF-31: intentos vinculados a una revisión original (segundo intento
+            # y transferencia). Los datos del intento y sus citas viven en ``data``.
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS transfer_attempts ("
+                "id TEXT PRIMARY KEY, review_id TEXT NOT NULL, "
+                "original_session_id TEXT, kind TEXT NOT NULL "
+                "CHECK (kind IN ('second_attempt', 'transfer')), "
+                "status TEXT NOT NULL "
+                "CHECK (status IN ('ready', 'completed', 'failed', 'abandoned')), "
+                "session_id TEXT, data TEXT NOT NULL, "
+                "created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, "
+                "version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1))"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_transfer_attempts_review "
+                "ON transfer_attempts(review_id, kind, updated_at DESC)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_transfer_attempts_session "
+                "ON transfer_attempts(session_id)"
+            )
 
     def schema_versions(self) -> list[int]:
         """Versiones de esquema aplicadas, en orden."""
@@ -2112,9 +2133,147 @@ class StudioStore:
             )
             return cursor.rowcount > 0
 
+    # --- segundo intento y transferencia (RF-31) --------------------------
+
+    TRANSFER_KINDS = ("second_attempt", "transfer")
+    TRANSFER_STATUSES = ("ready", "completed", "failed", "abandoned")
+
+    @staticmethod
+    def _transfer_attempt_row(conn, attempt_id):
+        return conn.execute(
+            "SELECT * FROM transfer_attempts WHERE id = ?", (attempt_id,)
+        ).fetchone()
+
+    @staticmethod
+    def _transfer_attempt_out(row) -> dict:
+        item = dict(row)
+        raw = item.pop("data", "{}")
+        try:
+            data = json.loads(raw) if raw else {}
+        except (TypeError, json.JSONDecodeError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        data.update({
+            "id": item["id"],
+            "review_id": item["review_id"],
+            "original_session_id": item.get("original_session_id"),
+            "kind": item["kind"],
+            "status": item["status"],
+            "session_id": item.get("session_id"),
+            "created_at": item["created_at"],
+            "updated_at": item["updated_at"],
+            "version": item["version"],
+        })
+        return data
+
+    def save_transfer_attempt(self, data: dict, expected_version=None) -> dict:
+        if not isinstance(data, dict):
+            raise InvalidRecord("El intento vinculado debe ser un objeto.")
+        attempt_id = data.get("id")
+        if attempt_id is None:
+            attempt_id = uuid.uuid4().hex
+        attempt_id = _identifier(attempt_id, "id")
+        review_id = _identifier(data.get("review_id"), "review_id")
+        if review_id is None:
+            raise InvalidRecord("El intento vinculado necesita review_id.")
+        kind = data.get("kind")
+        if kind not in self.TRANSFER_KINDS:
+            raise InvalidRecord("El tipo de intento vinculado no es válido.")
+        status = data.get("status", "ready")
+        if status not in self.TRANSFER_STATUSES:
+            raise InvalidRecord("El estado del intento vinculado no es válido.")
+        original_session_id = data.get("original_session_id")
+        if original_session_id is not None:
+            original_session_id = _identifier(original_session_id, "original_session_id")
+        session_id = data.get("session_id")
+        if session_id is not None:
+            session_id = _identifier(session_id, "session_id")
+        payload = dict(data)
+        for key in ("id", "review_id", "original_session_id", "kind", "status",
+                    "session_id", "created_at", "updated_at", "version"):
+            payload.pop(key, None)
+        try:
+            encoded = json.dumps(payload, ensure_ascii=False)
+        except (TypeError, ValueError) as exc:
+            raise InvalidRecord("El intento vinculado debe ser JSON válido.") from exc
+        try:
+            with self._write() as conn:
+                existing = self._transfer_attempt_row(conn, attempt_id)
+                if existing is None:
+                    if expected_version is not None and int(expected_version) != 0:
+                        raise VersionConflict("transfer_attempt", attempt_id,
+                                              expected_version, None)
+                    created_at = _timestamp(data.get("created_at"))
+                    updated_at = _timestamp(data.get("updated_at"), created_at)
+                    conn.execute(
+                        "INSERT INTO transfer_attempts (id, review_id, "
+                        "original_session_id, kind, status, session_id, data, "
+                        "created_at, updated_at, version) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
+                        (attempt_id, review_id, original_session_id, kind, status,
+                         session_id, encoded, created_at, updated_at),
+                    )
+                    return {"id": attempt_id, "status": "created", "version": 1}
+                current = existing["version"]
+                if expected_version is not None and int(expected_version) != current:
+                    raise VersionConflict("transfer_attempt", attempt_id,
+                                          expected_version, current)
+                updated_at = _timestamp(data.get("updated_at"))
+                conn.execute(
+                    "UPDATE transfer_attempts SET review_id = ?, "
+                    "original_session_id = ?, kind = ?, status = ?, session_id = ?, "
+                    "data = ?, updated_at = ?, version = ? "
+                    "WHERE id = ? AND version = ?",
+                    (review_id, original_session_id, kind, status, session_id,
+                     encoded, updated_at, current + 1, attempt_id, current),
+                )
+                return {"id": attempt_id, "status": "updated",
+                        "version": current + 1}
+        except sqlite3.IntegrityError as exc:
+            raise InvalidRecord(str(exc)) from exc
+
+    def get_transfer_attempt(self, attempt_id: str):
+        with self._read() as conn:
+            row = self._transfer_attempt_row(conn, attempt_id)
+            return self._transfer_attempt_out(row) if row is not None else None
+
+    def list_transfer_attempts(self, review_id=None, session_id=None, kind=None,
+                               status=None) -> list[dict]:
+        with self._read() as conn:
+            clauses = []
+            params = []
+            if review_id is not None:
+                clauses.append("review_id = ?")
+                params.append(review_id)
+            if session_id is not None:
+                clauses.append("session_id = ?")
+                params.append(session_id)
+            if kind is not None:
+                clauses.append("kind = ?")
+                params.append(kind)
+            if status is not None:
+                clauses.append("status = ?")
+                params.append(status)
+            where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+            rows = conn.execute(
+                "SELECT * FROM transfer_attempts" + where
+                + " ORDER BY updated_at DESC, created_at DESC, id DESC",
+                params,
+            ).fetchall()
+            return [self._transfer_attempt_out(row) for row in rows]
+
+    def delete_transfer_attempt(self, attempt_id: str) -> bool:
+        with self._write() as conn:
+            cursor = conn.execute(
+                "DELETE FROM transfer_attempts WHERE id = ?", (attempt_id,)
+            )
+            return cursor.rowcount > 0
+
     def clear_state(self) -> None:
         """Vacía todas las tablas del estudio en una sola transacción."""
         with self._write() as conn:
+            conn.execute("DELETE FROM transfer_attempts")
             conn.execute("DELETE FROM practice_sessions")
             conn.execute("DELETE FROM oral_evaluations")
             conn.execute("DELETE FROM evidence")
