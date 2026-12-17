@@ -178,6 +178,15 @@ class Handler(BaseHTTPRequestHandler):
                 with store.open_studio() as studio_store:
                     payload = studio.evidence_payload(studio_store)
                 return self._json(200, {"ok": True, **payload})
+            if path in ("/api/studio/cards/evidence", "/api/studio/card/evidence",
+                        "/api/studio/recovery", "/api/studio/recoveries"):
+                query = parse_qs(urlparse(self.path).query)
+                card_id = (query.get("card_id") or query.get("card") or [None])[0]
+                with store.open_studio() as studio_store:
+                    if card_id is not None and studio_store.get_card(card_id) is None:
+                        raise ApiError(404, "not_found", "no existe card %s" % card_id)
+                    payload = studio.card_evidence_payload(studio_store, card_id)
+                return self._json(200, {"ok": True, **payload})
             if path == "/api/studio/export":
                 with store.open_studio() as studio_store:
                     document = studio.export_document(studio_store)
@@ -334,6 +343,31 @@ class Handler(BaseHTTPRequestHandler):
                 body = self._json_body()
                 with store.open_studio() as studio_store:
                     payload = studio.update_observation(studio_store, body)
+                return self._json(200, {"ok": True, **payload})
+            if path in ("/api/studio/evidence", "/api/studio/card/evidence",
+                        "/api/studio/cards/evidence", "/api/studio/recovery",
+                        "/api/studio/recoveries", "/api/studio/evidence/record",
+                        "/api/studio/evidence/update", "/api/studio/evidence/edit",
+                        "/api/studio/recovery/record", "/api/studio/recovery/update",
+                        "/api/studio/recovery/edit"):
+                body = self._json_body()
+                with store.open_studio() as studio_store:
+                    payload = studio.handle_evidence(studio_store, body)
+                return self._json(200, {"ok": True, **payload})
+            if path in ("/api/studio/evidence/delete", "/api/studio/recovery/delete"):
+                body = self._json_body()
+                with store.open_studio() as studio_store:
+                    payload = studio.delete_evidence(studio_store, body)
+                return self._json(200, {"ok": True, **payload})
+            if path in ("/api/studio/evidence/confirm", "/api/studio/recovery/confirm"):
+                body = self._json_body()
+                with store.open_studio() as studio_store:
+                    payload = studio.confirm_evidence(studio_store, body)
+                return self._json(200, {"ok": True, **payload})
+            if path in ("/api/studio/evidence/process", "/api/studio/recovery/process"):
+                body = self._json_body()
+                with store.open_studio() as studio_store:
+                    payload = studio.process_session_evidence(studio_store, body)
                 return self._json(200, {"ok": True, **payload})
             if path == "/api/studio/card":
                 body = self._json_body()

@@ -11,7 +11,7 @@ import json
 import time
 from collections import OrderedDict
 
-from . import observations, store
+from . import evidence, observations, store
 
 MAX_TEXT = 4000
 MAX_LONG_TEXT = 10000
@@ -22,7 +22,7 @@ MAX_ITEMS = 50
 MAX_ITEM_JSON = 100000
 MAX_PREFS_JSON = 200000
 
-ENTITY_TYPES = ("session", "card", "review", "job")
+ENTITY_TYPES = ("session", "card", "review", "job", "evidence")
 JOB_STATES = ("queued", "running", "done", "failed")
 REVIEW_STATES = ("pending", "done", "failed")
 SESSION_STATES = ("open", "closed")
@@ -85,6 +85,16 @@ class ObservationNotFound(StudioError):
 class InvalidCard(StudioError):
     code = "invalid_card"
     status = 422
+
+
+class InvalidEvidence(StudioError):
+    code = "invalid_evidence"
+    status = 422
+
+
+class EvidenceNotFound(StudioError):
+    code = "evidence_not_found"
+    status = 404
 
 
 def _now_ms() -> int:
@@ -546,6 +556,27 @@ def _normalize_pending(raw_items, sessions_by_id):
     return reviews
 
 
+def _normalize_alternatives(value, label):
+    if value is None:
+        return []
+    if isinstance(value, str):
+        value = [part.strip() for part in value.split(",")]
+    if not isinstance(value, list):
+        raise InvalidImport("%s debe ser una lista de textos." % label)
+    clean = []
+    for index, item in enumerate(value):
+        if not isinstance(item, str):
+            raise InvalidImport("%s[%d] debe ser texto." % (label, index))
+        stripped = item.strip()
+        if len(stripped) > 500:
+            raise InvalidImport("%s[%d] supera el límite de tamaño." % (label, index))
+        if stripped and stripped not in clean:
+            clean.append(stripped)
+    if len(clean) > 20:
+        raise InvalidImport("%s supera el límite de 20 alternativas." % label)
+    return clean
+
+
 def _normalize_cards(raw_items):
     cards = []
     seen = set()
@@ -569,7 +600,7 @@ def _normalize_cards(raw_items):
         if created_at is None:
             created_at = due
         updated_at = _record_time(record, ("updated_at",), default=created_at)
-        cards.append({
+        card = {
             "id": raw_id,
             "phrase": phrase,
             "cue": cue,
@@ -578,7 +609,13 @@ def _normalize_cards(raw_items):
             "due": due,
             "created_at": created_at,
             "updated_at": updated_at,
-        })
+        }
+        alternatives = _normalize_alternatives(
+            record.get("alternatives"), "cards[%d].alternatives" % index
+        )
+        if alternatives:
+            card["alternatives"] = alternatives
+        cards.append(card)
     return cards
 
 
@@ -835,6 +872,17 @@ def _validate_session(session, label):
     if "status" in session and session["status"] is not None:
         if session["status"] not in SESSION_STATES:
             raise InvalidState("%s.status no es válido." % label)
+    if "clues" in session and session["clues"] is not None:
+        clues = session["clues"]
+        if isinstance(clues, list):
+            clues = {str(index): level for index, level in enumerate(clues)}
+        if not isinstance(clues, dict):
+            raise InvalidState("%s.clues debe ser un objeto o una lista." % label)
+        for turn_key, level in clues.items():
+            if not isinstance(turn_key, str) or not str(turn_key).isdigit():
+                raise InvalidState("%s.clues necesita índices numéricos." % label)
+            if evidence.normalize_clue(level) is None:
+                raise InvalidState("%s.clues[%s] no es un nivel válido." % (label, turn_key))
     if "turns" in session:
         turns = _list(session["turns"], "%s.turns" % label, limit=MAX_TURNS, exc=InvalidState)
         for index, turn in enumerate(turns):
@@ -905,6 +953,17 @@ def _validate_card(card, label):
     for key in ("level", "uses", "due", "created_at", "updated_at"):
         if key in card and card[key] is not None:
             _int(card[key], "%s.%s" % (label, key), min_value=0, exc=InvalidState)
+    if "alternatives" in card and card["alternatives"] is not None:
+        alternatives = card["alternatives"]
+        if isinstance(alternatives, str):
+            alternatives = [part.strip() for part in alternatives.split(",")]
+        if not isinstance(alternatives, list):
+            raise InvalidState("%s.alternatives debe ser una lista." % label)
+        if len(alternatives) > 20:
+            raise InvalidState("%s.alternatives supera el límite." % label)
+        for index, item in enumerate(alternatives):
+            _text(item, "%s.alternatives[%d]" % (label, index), limit=500,
+                  exc=InvalidState)
 
 
 def validate_state(state):
@@ -968,6 +1027,71 @@ def validate_expected_versions(expected):
                  min_value=0, exc=InvalidState)
 
 
+def _decorate_evidence(record, sessions_by_id=None) -> dict:
+    item = dict(record)
+    item["expression"] = item.get("phrase", "")
+    item["date"] = item.get("occurred_at")
+    item["session"] = item.get("session_id")
+    item["turn_index"] = item.get("turn")
+    item["clue_level"] = item.get("max_clue")
+    session = (sessions_by_id or {}).get(item.get("session_id"))
+    if session is not None:
+        item["session_title"] = session.get("title", "")
+        turns = session.get("turns") or []
+        turn = item.get("turn")
+        if isinstance(turn, int) and 0 <= turn < len(turns):
+            item["turn_content"] = turns[turn].get("content", "")
+            item["turn_author"] = turns[turn].get("author")
+    return item
+
+
+def _evidence_by_card(store_obj):
+    sessions = {row["id"]: row for row in store_obj.list_sessions()}
+    by_card = {}
+    all_items = []
+    for record in store_obj.list_evidence():
+        item = _decorate_evidence(record, sessions)
+        all_items.append(item)
+        by_card.setdefault(item.get("card_id"), []).append(item)
+    return by_card, all_items
+
+
+def _card_evidence_summary(card, records) -> dict:
+    summary = evidence.summarize(records)
+    summary["due"] = card.get("due")
+    summary["legacy"] = {
+        "uses": card.get("uses", 0),
+        "level": card.get("level", 0),
+    }
+    summary["uses"] = card.get("uses", 0)
+    summary["level"] = card.get("level", 0)
+    summary["expression"] = card.get("phrase", "")
+    return summary
+
+
+def _card_evidence_bundle(store_obj, card_id):
+    card = store_obj.get_card(card_id)
+    if card is None:
+        return None, []
+    sessions = {row["id"]: row for row in store_obj.list_sessions()}
+    records = [
+        _decorate_evidence(record, sessions)
+        for record in store_obj.list_evidence(card_id=card_id)
+    ]
+    return _card_evidence_summary(card, records), records
+
+
+def _decorate_saved_evidence(store_obj, record) -> dict:
+    if record is None:
+        return None
+    sessions = {}
+    if record.get("session_id"):
+        session = store_obj.get_session(record["session_id"])
+        if session is not None:
+            sessions[record["session_id"]] = session
+    return _decorate_evidence(record, sessions)
+
+
 def state_payload(store_obj) -> dict:
     state = store_obj.load_state()
     for key in ("history", "pending"):
@@ -975,14 +1099,47 @@ def state_payload(store_obj) -> dict:
             # ``items`` se conserva tal cual (contrato anterior); ``observations``
             # añade la lectura de citas y decisiones de RF-23.
             review["observations"] = observations.decorate_review(review)
+    by_card, all_evidence = _evidence_by_card(store_obj)
+    cards = state.get("cards") or []
+    if cards or all_evidence:
+        for card in cards:
+            records = by_card.get(card.get("id"), [])
+            summary = _card_evidence_summary(card, records)
+            card["evidence"] = records
+            card["summary"] = summary
+            card["evidence_summary"] = summary
+        state["evidence"] = all_evidence
+        state["evidence_summary"] = evidence.summarize(all_evidence)
     versions = {
         "sessions": {row["id"]: row["version"] for row in store_obj.list_sessions()},
         "reviews": {row["id"]: row["version"] for row in store_obj.list_reviews()},
         "jobs": {row["id"]: row["version"] for row in store_obj.list_jobs()},
         "cards": {row["id"]: row["version"] for row in store_obj.list_cards()},
+        "evidence": {row["id"]: row["version"] for row in store_obj.list_evidence()},
         "preferences": store_obj.preferences_version(),
     }
     return {"state": state, "versions": versions}
+
+
+def _incoming_sessions(state):
+    rows = []
+    if isinstance(state.get("current"), dict):
+        rows.append(state["current"])
+    for session in state.get("sessions") or []:
+        if isinstance(session, dict):
+            rows.append(session)
+    return rows
+
+
+def _persist_derived_evidence(store_obj, session) -> list[dict]:
+    derived = evidence.derive_session_evidence(session, store_obj.list_cards())
+    saved = []
+    for record in derived:
+        result = store_obj.save_evidence(record, dedupe=True)
+        current = store_obj.get_evidence(result["id"])
+        if current is not None:
+            saved.append(current)
+    return saved
 
 
 def save_state(store_obj, body) -> dict:
@@ -1008,7 +1165,93 @@ def save_state(store_obj, body) -> dict:
                     ]
                 rows.append(review)
             clean[key] = rows
+    # Alias habituales de las alternativas válidas de una tarjeta.
+    if isinstance(clean.get("cards"), list):
+        normalized_cards = []
+        for row in clean["cards"]:
+            if isinstance(row, dict) and "alternatives" not in row:
+                for alias in ("synonyms", "valid_alternatives"):
+                    if alias in row:
+                        row = dict(row)
+                        row["alternatives"] = row.get(alias)
+                        break
+            normalized_cards.append(row)
+        clean["cards"] = normalized_cards
+    incoming_sessions = _incoming_sessions(state)
+    # Las pistas pueden llegar como mapa ``clues``, lista o en cada turno; se
+    # normalizan a ``clues`` por índice de turno antes de guardar para que un
+    # turno con pista no contamine a los demás al reabrir.
+    for payload_session in incoming_sessions:
+        if not isinstance(payload_session, dict):
+            continue
+        extracted = {}
+        for alias in ("clues", "turn_clues", "clue_levels", "max_clues"):
+            raw = payload_session.get(alias)
+            if isinstance(raw, dict):
+                for key, value in raw.items():
+                    if str(key).strip().isdigit():
+                        level = evidence.normalize_clue(value)
+                        if level is not None:
+                            index = int(str(key).strip())
+                            extracted[index] = max(extracted.get(index, 0), level)
+            elif isinstance(raw, list):
+                for index, value in enumerate(raw):
+                    level = evidence.normalize_clue(value)
+                    if level is not None:
+                        extracted[index] = max(extracted.get(index, 0), level)
+        for index, turn in enumerate(payload_session.get("turns") or []):
+            if not isinstance(turn, dict):
+                continue
+            for extra in ("clue", "max_clue", "clue_level", "hint_level"):
+                if extra in turn:
+                    level = evidence.normalize_clue(turn.get(extra))
+                    if level is not None:
+                        extracted[index] = max(extracted.get(index, 0), level)
+        if extracted:
+            payload_session["clues"] = {str(index): level for index, level in extracted.items()}
+            sid = payload_session.get("id")
+            if sid:
+                if isinstance(clean.get("current"), dict) and clean["current"].get("id") == sid:
+                    clean["current"] = dict(clean["current"])
+                    clean["current"]["clues"] = payload_session["clues"]
+                for index, row in enumerate(clean.get("sessions") or []):
+                    if isinstance(row, dict) and row.get("id") == sid:
+                        row_copy = dict(row)
+                        row_copy["clues"] = payload_session["clues"]
+                        clean["sessions"] = list(clean["sessions"])
+                        clean["sessions"][index] = row_copy
     store_obj.save_state(clean, expected_versions=expected)
+    # Al cerrar una sesión desde el flujo normal se derivan sus evidencias una
+    # sola vez; el id determinista hace que reintentar el mismo guardado no duplique.
+    for payload_session in incoming_sessions:
+        if payload_session.get("status") != "closed":
+            continue
+        sid = payload_session.get("id")
+        if not isinstance(sid, str) or not sid:
+            continue
+        stored = store_obj.get_session(sid)
+        if stored is None:
+            continue
+        merged = dict(stored)
+        for key in ("clues", "turn_clues", "clue_levels", "max_clues",
+                    "remembered", "outcome", "alternatives", "synonyms",
+                    "valid_alternatives", "task_type"):
+            if key in payload_session:
+                merged[key] = payload_session[key]
+        incoming_turns = payload_session.get("turns")
+        stored_turns = merged.get("turns") or []
+        if isinstance(incoming_turns, list) and stored_turns:
+            merged_turns = []
+            for index, turn in enumerate(stored_turns):
+                item = dict(turn)
+                if index < len(incoming_turns) and isinstance(incoming_turns[index], dict):
+                    source = incoming_turns[index]
+                    for extra in ("clue", "max_clue", "clue_level"):
+                        if extra in source:
+                            item[extra] = source[extra]
+                merged_turns.append(item)
+            merged["turns"] = merged_turns
+        _persist_derived_evidence(store_obj, merged)
     return state_payload(store_obj)
 
 
@@ -1021,7 +1264,7 @@ def delete_record(store_obj, data) -> dict:
     data = _obj(data, "delete", InvalidState)
     entity = data.get("entity")
     if entity not in ENTITY_TYPES:
-        raise InvalidState("entity debe ser session, card, review o job.")
+        raise InvalidState("entity debe ser session, card, review, job o evidence.")
     entity_id = _identifier(data.get("id"), "id", exc=InvalidState)
     if entity_id is None:
         raise InvalidState("Falta el id que se quiere borrar.")
@@ -1033,12 +1276,14 @@ def delete_record(store_obj, data) -> dict:
         "card": store_obj.get_card,
         "review": store_obj.get_review,
         "job": store_obj.get_job,
+        "evidence": store_obj.get_evidence,
     }
     deleters = {
         "session": store_obj.delete_session,
         "card": store_obj.delete_card,
         "review": store_obj.delete_review,
         "job": store_obj.delete_job,
+        "evidence": store_obj.delete_evidence,
     }
     current = getters[entity](entity_id)
     if current is None:
@@ -1048,7 +1293,397 @@ def delete_record(store_obj, data) -> dict:
     deleted = deleters[entity](entity_id)
     if not deleted:
         raise NotFound("no existe %s %s" % (entity, entity_id))
-    return {"deleted": True, "entity": entity, "id": entity_id}
+    result = {"deleted": True, "entity": entity, "id": entity_id}
+    if entity == "evidence":
+        card_id = current.get("card_id")
+        result["card_id"] = card_id
+        summary, _records = _card_evidence_bundle(store_obj, card_id)
+        if summary is not None:
+            result["summary"] = summary
+    return result
+
+
+# --- evidencias de recuperación (RF-24) ------------------------------------
+
+
+_EVIDENCE_NOTE_LIMIT = 2000
+_EVIDENCE_TEXT_LIMIT = 4000
+
+
+def _evidence_card(store_obj, body, existing=None):
+    if existing is not None:
+        card = store_obj.get_card(existing.get("card_id"))
+        if card is None:
+            raise InvalidEvidence("La tarjeta de la evidencia ya no existe.")
+        return card
+    card_id = body.get("card_id")
+    if card_id is not None:
+        card_id = _identifier(card_id, "card_id", exc=InvalidEvidence)
+        card = store_obj.get_card(card_id)
+        if card is None:
+            raise InvalidEvidence("No existe la tarjeta %s." % card_id)
+        return card
+    phrase = body.get("phrase", body.get("expression"))
+    card = evidence.find_card(store_obj.list_cards(), phrase)
+    if card is None:
+        raise InvalidEvidence("La evidencia necesita una tarjeta existente.")
+    return card
+
+
+def _evidence_kind(value, *, required=False):
+    kind = evidence.normalize_kind(value)
+    if kind is None and required:
+        raise InvalidEvidence("El tipo de evidencia no es válido.")
+    return kind
+
+
+def _evidence_status(value, *, default="confirmed"):
+    status = evidence.normalize_status(value, default=default)
+    if status is None:
+        raise InvalidEvidence("El estado de la evidencia no es válido.")
+    return status
+
+
+def _evidence_time(body, keys, default):
+    for key in keys:
+        if key in body and body[key] not in (None, ""):
+            try:
+                return evidence.parse_time(body[key], default)
+            except ValueError as exc:
+                raise InvalidEvidence(str(exc)) from exc
+    return default
+
+
+def _evidence_turn(value):
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise InvalidEvidence("El turno debe ser un entero no negativo.")
+    if isinstance(value, int):
+        turn = value
+    elif isinstance(value, str) and value.strip().isdigit():
+        turn = int(value.strip())
+    else:
+        raise InvalidEvidence("El turno debe ser un entero no negativo.")
+    if turn < 0:
+        raise InvalidEvidence("El turno debe ser un entero no negativo.")
+    return turn
+
+
+def _evidence_clue(value):
+    level = evidence.normalize_clue(value)
+    if level is None:
+        raise InvalidEvidence("La pista máxima debe ser un nivel no negativo.")
+    return level
+
+
+def _evidence_text(value, label, *, default="", limit=_EVIDENCE_TEXT_LIMIT):
+    return _text(value, label, default=default, limit=limit, exc=InvalidEvidence)
+
+
+def _evidence_opt_text(value, label, *, limit=_EVIDENCE_TEXT_LIMIT):
+    return _opt_text(value, label, limit=limit, exc=InvalidEvidence)
+
+
+def _evidence_summary_result(store_obj, card_id, saved, *, duplicate=False, **extra):
+    summary, records = _card_evidence_bundle(store_obj, card_id)
+    payload = {
+        "evidence": _decorate_saved_evidence(store_obj, saved),
+        "duplicate": bool(duplicate),
+        "card_id": card_id,
+        "summary": summary,
+        "card_evidence": records,
+    }
+    payload.update(extra)
+    return payload
+
+
+def record_evidence(store_obj, body: dict) -> dict:
+    """Registra una evidencia manual o procedente de un turno."""
+    if not isinstance(body, dict):
+        raise InvalidEvidence("El cuerpo debe ser un objeto JSON.")
+    card = _evidence_card(store_obj, body)
+    kind = _evidence_kind(body.get("kind", body.get("type")), required=True)
+    occurred_at = _evidence_time(
+        body, ("occurred_at", "date", "fecha"), _now_ms()
+    )
+    session_id = _evidence_opt_text(
+        body.get("session_id", body.get("session")), "session_id", limit=MAX_ID
+    )
+    turn = _evidence_turn(body.get("turn", body.get("turn_index")))
+    task_type = _evidence_text(
+        body.get("task_type", body.get("task_kind", "")), "task_type", limit=MAX_ID
+    )
+    max_clue = _evidence_clue(
+        body.get("max_clue", body.get("clue", body.get("clue_level")))
+    )
+    origin = _evidence_text(body.get("origin"), "origin", default="manual",
+                            limit=MAX_ID) or "manual"
+    default_status = ("pending" if body.get("doubtful") or body.get("needs_confirmation")
+                      else "confirmed")
+    status = _evidence_status(body.get("status"), default=default_status)
+    quote = _evidence_text(
+        body.get("quote", body.get("text", body.get("context", ""))), "quote"
+    )
+    note = _evidence_text(body.get("note"), "note", limit=_EVIDENCE_NOTE_LIMIT)
+    outcome = _evidence_opt_text(body.get("outcome"), "outcome", limit=MAX_ID)
+    matched_text = _evidence_opt_text(body.get("matched_text"), "matched_text")
+    used_expression = body.get("used_expression", True)
+    if not isinstance(used_expression, bool):
+        used_expression = bool(used_expression)
+    evidence_key = _identifier(
+        body.get("id", body.get("evidence_id")), "id", exc=InvalidEvidence
+    )
+    if evidence_key is None and (session_id is not None or turn is not None):
+        evidence_key = evidence.evidence_id(
+            kind, card["id"], session_id, "-" if turn is None else turn, origin
+        )
+    expected = body.get("expected_version")
+    if expected is not None:
+        expected = _int(expected, "expected_version", min_value=0, exc=InvalidEvidence)
+    data = {
+        "id": evidence_key,
+        "card_id": card["id"],
+        "phrase": card.get("phrase", ""),
+        "kind": kind,
+        "occurred_at": occurred_at,
+        "session_id": session_id,
+        "turn": turn,
+        "task_type": task_type,
+        "max_clue": max_clue,
+        "origin": origin,
+        "status": status,
+        "quote": quote,
+        "note": note,
+        "outcome": outcome,
+        "matched_text": matched_text,
+        "used_expression": used_expression,
+        "created_at": occurred_at,
+        "updated_at": _now_ms(),
+    }
+    result = store_obj.save_evidence(data, expected_version=expected, dedupe=True)
+    saved = store_obj.get_evidence(result["id"])
+    return _evidence_summary_result(
+        store_obj, card["id"], saved,
+        duplicate=result["status"] == "exists",
+        version=result["version"],
+        status=result["status"],
+    )
+
+
+def update_evidence(store_obj, body: dict) -> dict:
+    """Edita, confirma o descarta una evidencia existente."""
+    if not isinstance(body, dict):
+        raise InvalidEvidence("El cuerpo debe ser un objeto JSON.")
+    evidence_key = _identifier(
+        body.get("id", body.get("evidence_id")), "id", exc=InvalidEvidence
+    )
+    if evidence_key is None:
+        raise InvalidEvidence("Falta el id de la evidencia.")
+    existing = store_obj.get_evidence(evidence_key)
+    if existing is None:
+        raise EvidenceNotFound("No existe la evidencia %s." % evidence_key)
+    action_raw = body.get("action")
+    action = (action_raw.strip().casefold().replace("-", "_").replace(" ", "_")
+              if isinstance(action_raw, str) else "")
+    if action in ("delete", "remove", "erase"):
+        return delete_evidence(store_obj, body)
+    card = _evidence_card(store_obj, body, existing=existing)
+    data = {
+        "id": evidence_key,
+        "card_id": existing["card_id"],
+        "phrase": existing.get("phrase", ""),
+        "kind": existing.get("kind"),
+        "occurred_at": existing.get("occurred_at"),
+        "session_id": existing.get("session_id"),
+        "turn": existing.get("turn"),
+        "task_type": existing.get("task_type", ""),
+        "max_clue": existing.get("max_clue", 0),
+        "origin": existing.get("origin", "manual"),
+        "status": existing.get("status", "confirmed"),
+        "quote": existing.get("quote", ""),
+        "note": existing.get("note", ""),
+        "outcome": existing.get("outcome"),
+        "matched_text": existing.get("matched_text"),
+        "used_expression": existing.get("used_expression", True),
+    }
+    if action in ("confirm", "accept", "accept_evidence", "confirmar"):
+        data["status"] = "confirmed"
+    elif action in ("dismiss", "discard", "reject", "descartar"):
+        data["status"] = "dismissed"
+    elif action in ("reopen", "pending", "confirm_pending"):
+        data["status"] = "pending"
+    if "kind" in body or "type" in body:
+        data["kind"] = _evidence_kind(body.get("kind", body.get("type")), required=True)
+    if any(key in body for key in ("occurred_at", "date", "fecha")):
+        data["occurred_at"] = _evidence_time(
+            body, ("occurred_at", "date", "fecha"), existing["occurred_at"]
+        )
+    if "session_id" in body or "session" in body:
+        data["session_id"] = _evidence_opt_text(
+            body.get("session_id", body.get("session")), "session_id", limit=MAX_ID
+        )
+    if "turn" in body or "turn_index" in body:
+        data["turn"] = _evidence_turn(body.get("turn", body.get("turn_index")))
+    if "task_type" in body or "task_kind" in body:
+        data["task_type"] = _evidence_text(
+            body.get("task_type", body.get("task_kind", "")), "task_type",
+            limit=MAX_ID,
+        )
+    if "max_clue" in body or "clue" in body or "clue_level" in body:
+        data["max_clue"] = _evidence_clue(
+            body.get("max_clue", body.get("clue", body.get("clue_level")))
+        )
+    if "origin" in body:
+        data["origin"] = _evidence_text(
+            body.get("origin"), "origin", limit=MAX_ID
+        ) or existing.get("origin", "manual")
+    if "status" in body:
+        data["status"] = _evidence_status(body.get("status"))
+    if "quote" in body or "text" in body:
+        data["quote"] = _evidence_text(body.get("quote", body.get("text", "")), "quote")
+    if "phrase" in body or "expression" in body:
+        data["phrase"] = _evidence_text(
+            body.get("phrase", body.get("expression", "")), "phrase", limit=500
+        )
+    if "note" in body:
+        data["note"] = _evidence_text(
+            body.get("note"), "note", limit=_EVIDENCE_NOTE_LIMIT
+        )
+    if "outcome" in body:
+        data["outcome"] = _evidence_opt_text(body.get("outcome"), "outcome", limit=MAX_ID)
+    if "matched_text" in body:
+        data["matched_text"] = _evidence_opt_text(body.get("matched_text"), "matched_text")
+    if "used_expression" in body:
+        data["used_expression"] = bool(body.get("used_expression"))
+    expected = body.get("expected_version")
+    if expected is not None:
+        expected = _int(expected, "expected_version", min_value=0, exc=InvalidEvidence)
+    data["updated_at"] = _now_ms()
+    result = store_obj.save_evidence(data, expected_version=expected)
+    saved = store_obj.get_evidence(result["id"])
+    return _evidence_summary_result(
+        store_obj, card["id"], saved,
+        version=result["version"], status=result["status"],
+    )
+
+
+def confirm_evidence(store_obj, body: dict) -> dict:
+    if not isinstance(body, dict):
+        raise InvalidEvidence("El cuerpo debe ser un objeto JSON.")
+    payload = dict(body)
+    payload["action"] = "confirm"
+    return update_evidence(store_obj, payload)
+
+
+def delete_evidence(store_obj, body: dict) -> dict:
+    if not isinstance(body, dict):
+        raise InvalidEvidence("El cuerpo debe ser un objeto JSON.")
+    evidence_key = _identifier(
+        body.get("id", body.get("evidence_id")), "id", exc=InvalidEvidence
+    )
+    if evidence_key is None:
+        raise InvalidEvidence("Falta el id de la evidencia.")
+    existing = store_obj.get_evidence(evidence_key)
+    if existing is None:
+        raise EvidenceNotFound("No existe la evidencia %s." % evidence_key)
+    expected = body.get("expected_version")
+    if expected is not None:
+        expected = _int(expected, "expected_version", min_value=0, exc=InvalidEvidence)
+        if existing.get("version") != expected:
+            raise store.VersionConflict(
+                "evidence", evidence_key, expected, existing.get("version")
+            )
+    if not store_obj.delete_evidence(evidence_key):
+        raise EvidenceNotFound("No existe la evidencia %s." % evidence_key)
+    card_id = existing.get("card_id")
+    summary, records = _card_evidence_bundle(store_obj, card_id)
+    return {
+        "deleted": True,
+        "id": evidence_key,
+        "card_id": card_id,
+        "summary": summary,
+        "card_evidence": records,
+    }
+
+
+def handle_evidence(store_obj, body: dict) -> dict:
+    """Despacha las acciones de ``/api/studio/evidence``."""
+    if not isinstance(body, dict):
+        raise InvalidEvidence("El cuerpo debe ser un objeto JSON.")
+    action = body.get("action")
+    if action is None:
+        if "card_id" in body or "phrase" in body or "expression" in body:
+            return record_evidence(store_obj, body)
+        if "id" in body or "evidence_id" in body:
+            return update_evidence(store_obj, body)
+        return record_evidence(store_obj, body)
+    if not isinstance(action, str):
+        raise InvalidEvidence("La acción de evidencia no es válida.")
+    key = action.strip().casefold().replace("-", "_").replace(" ", "_")
+    if key in ("record", "add", "create", "registrar", "anadir", "añadir"):
+        return record_evidence(store_obj, body)
+    if key in ("update", "edit", "save", "editar", "guardar"):
+        return update_evidence(store_obj, body)
+    if key in ("confirm", "accept", "confirmar", "aceptar"):
+        return confirm_evidence(store_obj, body)
+    if key in ("delete", "remove", "erase", "borrar", "eliminar"):
+        return delete_evidence(store_obj, body)
+    if key in ("process", "scan", "derive", "procesar"):
+        return process_session_evidence(store_obj, body)
+    raise InvalidEvidence("Acción de evidencia desconocida: %s." % action)
+
+
+def process_session_evidence(store_obj, body: dict) -> dict:
+    """Deriva evidencias de una sesión cerrada (procesado idempotente)."""
+    if not isinstance(body, dict):
+        raise InvalidEvidence("El cuerpo debe ser un objeto JSON.")
+    payload_session = body.get("session") if isinstance(body.get("session"), dict) else None
+    session_id = body.get("session_id")
+    if session_id is None and payload_session is not None:
+        session_id = payload_session.get("id")
+    if session_id is None:
+        candidate = body.get("id")
+        if isinstance(candidate, str):
+            session_id = candidate
+    if session_id is not None:
+        session_id = _identifier(session_id, "session_id", exc=InvalidEvidence)
+    session = None
+    if session_id is not None:
+        session = store_obj.get_session(session_id)
+    if payload_session is not None:
+        merged = dict(session or {})
+        merged.update(payload_session)
+        if not merged.get("id") and session_id is None:
+            raise InvalidEvidence("La sesión necesita un id.")
+        session = merged
+    if session is None:
+        if session_id is None:
+            raise InvalidEvidence("Falta el id de la sesión que se quiere procesar.")
+        raise NotFound("no existe session %s" % session_id)
+    if session.get("status") not in (None, "closed"):
+        raise InvalidEvidence("Solo se procesan sesiones cerradas.")
+    for key in ("remembered", "outcome", "alternatives", "task_type", "clues"):
+        if key in body:
+            session[key] = body[key]
+    before = {record["id"] for record in store_obj.list_evidence(session_id=session["id"])}
+    saved_now = _persist_derived_evidence(store_obj, session)
+    after = store_obj.list_evidence(session_id=session["id"])
+    created_ids = {record["id"] for record in saved_now} - before
+    sessions = {session["id"]: session}
+    decorated = [_decorate_evidence(record, sessions) for record in after]
+    cards = []
+    for card_id in sorted({record.get("card_id") for record in after if record.get("card_id")}):
+        summary, _records = _card_evidence_bundle(store_obj, card_id)
+        if summary is not None:
+            cards.append({"card_id": card_id, "summary": summary})
+    return {
+        "session_id": session["id"],
+        "evidence": decorated,
+        "created": len(created_ids),
+        "duplicates": len(saved_now) - len(created_ids),
+        "cards": cards,
+    }
 
 
 # --- observaciones y evidencias (RF-23) ------------------------------------
@@ -1122,8 +1757,55 @@ def update_observation(store_obj, body: dict) -> dict:
 
 
 def evidence_payload(store_obj) -> dict:
-    """Observaciones válidas y vigentes para el perfil y las métricas."""
-    return observations.evidence(store_obj.list_reviews(status="done"))
+    """Observaciones válidas (RF-23) y evidencias de recuperación (RF-24)."""
+    doc = observations.evidence(store_obj.list_reviews(status="done"))
+    payload = state_payload(store_obj)
+    state = payload["state"]
+    cards = []
+    for card in state.get("cards") or []:
+        summary = card.get("summary") or {}
+        cards.append({
+            "id": card.get("id"),
+            "card_id": card.get("id"),
+            "phrase": card.get("phrase", ""),
+            "cue": card.get("cue", ""),
+            "due": card.get("due"),
+            "alternatives": card.get("alternatives", []),
+            "summary": summary,
+            "counts": summary.get("counts", {}),
+            "legacy": summary.get("legacy", {}),
+            "evidence": card.get("evidence", []),
+        })
+    doc["cards"] = cards
+    doc["recoveries"] = state.get("evidence", [])
+    doc["evidence"] = state.get("evidence", [])
+    doc["recovery_profile"] = state.get("evidence_summary", {})
+    return doc
+
+
+def card_evidence_payload(store_obj, card_id=None) -> dict:
+    """Evidencias de recuperación agrupadas por tarjeta (sin métricas de RF-23)."""
+    payload = state_payload(store_obj)
+    state = payload["state"]
+    cards = []
+    for card in state.get("cards") or []:
+        if card_id is not None and card.get("id") != card_id:
+            continue
+        cards.append({
+            "id": card.get("id"),
+            "card_id": card.get("id"),
+            "phrase": card.get("phrase", ""),
+            "cue": card.get("cue", ""),
+            "due": card.get("due"),
+            "alternatives": card.get("alternatives", []),
+            "summary": card.get("summary") or {},
+            "evidence": card.get("evidence", []),
+        })
+    return {
+        "cards": cards,
+        "evidence": state.get("evidence", []),
+        "summary": state.get("evidence_summary", {}),
+    }
 
 
 def add_card(store_obj, body: dict) -> dict:
@@ -1138,6 +1820,21 @@ def add_card(store_obj, body: dict) -> dict:
         cue = ""
     if not isinstance(cue, str) or len(cue) > 2000:
         raise InvalidCard("La pista debe ser texto de hasta 2000 caracteres.")
+    alternatives = body.get("alternatives")
+    if alternatives is None:
+        alternatives = body.get("synonyms", body.get("valid_alternatives"))
+    if alternatives is None:
+        alternatives = []
+    if isinstance(alternatives, str):
+        alternatives = [part.strip() for part in alternatives.split(",")]
+    if not isinstance(alternatives, list) or len(alternatives) > 20:
+        raise InvalidCard("Las alternativas deben ser una lista de hasta 20 textos.")
+    clean_alternatives = []
+    for item in alternatives:
+        if not isinstance(item, str) or len(item.strip()) > 500:
+            raise InvalidCard("Cada alternativa debe ser texto de hasta 500 caracteres.")
+        if item.strip() and item.strip() not in clean_alternatives:
+            clean_alternatives.append(item.strip())
     now = _now_ms()
     due = body.get("due", now)
     if due is not None:
@@ -1153,11 +1850,18 @@ def add_card(store_obj, body: dict) -> dict:
         "created_at": now,
         "updated_at": now,
     }
+    if clean_alternatives:
+        data["alternatives"] = clean_alternatives
     if body.get("id") is not None:
         data["id"] = _identifier(body.get("id"), "id", exc=InvalidCard)
     result = store_obj.ensure_card(data)
+    card = dict(result["card"])
+    summary, records = _card_evidence_bundle(store_obj, card["id"])
+    card["evidence"] = records
+    card["summary"] = summary
+    card["evidence_summary"] = summary
     return {
-        "card": result["card"],
+        "card": card,
         "duplicate": result["status"] == "exists",
         "version": result["version"],
     }
@@ -1238,7 +1942,7 @@ def _legacy_pending(review: dict) -> dict:
 
 
 def _legacy_card(card: dict) -> dict:
-    return {
+    out = {
         "id": card["id"],
         "phrase": card.get("phrase", ""),
         "cue": card.get("cue", ""),
@@ -1248,6 +1952,9 @@ def _legacy_card(card: dict) -> dict:
         "created_at": card.get("created_at"),
         "updated_at": card.get("updated_at"),
     }
+    if card.get("alternatives"):
+        out["alternatives"] = list(card["alternatives"])
+    return out
 
 
 def export_document(store_obj) -> dict:
