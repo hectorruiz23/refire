@@ -22,6 +22,12 @@ const day = 86400000;
 const due = () => db.cards.filter(c => c.due <= Date.now()).sort((a,b) => a.due-b.due);
 const when = t => new Date(t).toLocaleDateString('es-ES',{day:'numeric',month:'short',year:'numeric'});
 let catalog = [], filter = '', busy = false, recorder, timer, player, playback = 0;
+let voiceData = null;
+let voiceLoading = false;
+let voiceFailed = '';
+let voiceTrace = null;
+let voiceTraceMeta = null;
+let lastVoiceLatency = null;
 let draftTimer = null;
 let editingEvidence = null;
 let turnTarget = null;
@@ -762,20 +768,143 @@ function silence() {
   player?.pause();
   window.speechSynthesis?.cancel();
 }
-async function speak(text) {
+const VOICE_STAGE_LABELS = {
+  transcription: 'transcripción', generation: 'generación',
+  synthesis: 'síntesis', playback_wait: 'espera de reproducción'
+};
+function voiceLib() { return globalThis.RefireVoiceLatency || null; }
+function voiceNow() {
+  return globalThis.performance && typeof performance.now === 'function'
+    ? performance.now() : Date.now();
+}
+function formatVoiceMs(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return '—';
+  if (n >= 1000) return (n / 1000).toFixed(2) + ' s';
+  return Math.round(n) + ' ms';
+}
+function beginVoiceTrace() {
+  const lib = voiceLib();
+  if (!lib) return null;
+  voiceTrace = lib.createTrace(voiceNow);
+  voiceTraceMeta = null;
+  return voiceTrace;
+}
+function postVoiceDiagnostics(record) {
+  fetchJson('/api/studio/diagnostics', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body:JSON.stringify(record)
+  }).then(result => {
+    if (voiceData && result && result.summary) {
+      voiceData = {...voiceData, latency: result.summary};
+      if (route() === 'settings') render();
+    }
+  }).catch(() => { /* el diagnóstico nunca tumba la conversación */ });
+}
+function rememberVoiceLatency(trace, record) {
+  if (voiceTrace === trace) voiceTrace = null;
+  if (voiceTraceMeta && voiceTraceMeta.trace === trace) voiceTraceMeta = null;
+  lastVoiceLatency = {sessionId: db.current ? db.current.id : null, record};
+  renderVoiceLatencyStatus();
+  postVoiceDiagnostics(record);
+}
+function finishVoiceTrace(trace, engine, modelMs) {
+  if (!trace) return null;
+  const record = trace.finish({engine: engine || 'piper', modelMs, source: 'real'});
+  if (!record) return null;
+  rememberVoiceLatency(trace, record);
+  return record;
+}
+function finishVoiceTraceFailure(trace, failure, engine, modelMs) {
+  if (!trace) return null;
+  const record = trace.finishFailure(failure || 'error', {
+    engine: engine || 'unknown', modelMs, source: 'real'
+  });
+  if (!record) return null;
+  rememberVoiceLatency(trace, record);
+  return record;
+}
+function voiceLatencySummaryText(record) {
+  if (!record) return '';
+  const stages = record.stages_ms || {};
+  const bits = [];
+  if (record.status === 'failed') {
+    bits.push('último turno sin medición completa (' + (record.failure || 'error') + ')');
+  } else {
+    bits.push('Espera técnica ' + formatVoiceMs(record.technical_wait_ms));
+    for (const key of ['transcription', 'generation', 'synthesis', 'playback_wait']) {
+      if (Number.isFinite(Number(stages[key]))) {
+        bits.push(VOICE_STAGE_LABELS[key] + ' ' + formatVoiceMs(stages[key]));
+      }
+    }
+  }
+  if (Number(record.manual_edit_ms) > 0) {
+    bits.push('edición manual ' + formatVoiceMs(record.manual_edit_ms) + ' (excluida)');
+  }
+  const engines = {piper:'Piper', kokoro:'Kokoro', browser:'voz del navegador',
+    browser_fallback:'voz del navegador', unknown:'voz sin identificar'};
+  bits.push('voz ' + (engines[record.engine] || record.engine || 'sin identificar'));
+  if (Number.isFinite(Number(record.model_ms))) {
+    bits.push('modelo ' + formatVoiceMs(record.model_ms));
+  }
+  return bits.join(' · ');
+}
+function renderVoiceLatencyStatus() {
+  const node = $('voice-latency-status');
+  if (!node) return;
+  if (!lastVoiceLatency || !db.current || lastVoiceLatency.sessionId !== db.current.id) {
+    node.hidden = true;
+    node.textContent = '';
+    return;
+  }
+  node.textContent = voiceLatencySummaryText(lastVoiceLatency.record);
+  node.hidden = !node.textContent;
+}
+async function speak(text, trace = null) {
   silence();
   const token = playback;
+  const traceModelMs = trace && voiceTraceMeta && voiceTraceMeta.trace === trace
+    ? voiceTraceMeta.modelMs : null;
+  if (trace) trace.mark('tts_start');
   try {
     const {wav} = await request('voice',{text});
-    if (token !== playback) return;
+    if (token !== playback) {
+      finishVoiceTraceFailure(trace, 'cancelled', 'piper', traceModelMs);
+      return;
+    }
+    if (trace) trace.mark('tts_done');
     player = new Audio('data:audio/wav;base64,' + wav);
+    let started = false;
+    const markPlaying = () => {
+      if (started) return;
+      started = true;
+      if (trace) trace.mark('play_start');
+      finishVoiceTrace(trace, 'piper', traceModelMs);
+    };
+    if (player.addEventListener) player.addEventListener('playing', markPlaying, {once:true});
     await player.play();
+    markPlaying();
   } catch {
-    if (token !== playback) return;
+    if (token !== playback) {
+      finishVoiceTraceFailure(trace, 'cancelled', 'browser', traceModelMs);
+      return;
+    }
     const voice = window.speechSynthesis?.getVoices().find(v => v.localService && v.lang.startsWith('en'));
-    if (!voice) return notice('Audio no disponible. Pulsa Escuchar para reintentar o continúa por escrito.');
+    if (!voice) {
+      const failure = trace && trace.has('tts_done') ? 'playback_failed' : 'tts_unavailable';
+      finishVoiceTraceFailure(trace, failure, 'unknown', traceModelMs);
+      return notice('Audio no disponible. Pulsa Escuchar para reintentar o continúa por escrito.');
+    }
+    if (trace && !trace.has('tts_done')) trace.mark('tts_done');
     const msg = new SpeechSynthesisUtterance(text);
     msg.voice = voice;
+    if (trace) {
+      msg.onstart = () => {
+        trace.mark('play_start');
+        finishVoiceTrace(trace, 'browser', traceModelMs);
+      };
+      msg.onerror = () => finishVoiceTraceFailure(trace, 'playback_failed', 'browser', traceModelMs);
+    }
     speechSynthesis.speak(msg);
   }
 }
@@ -1699,6 +1828,7 @@ function chat() {
     <div class="card"><textarea id="draft" maxlength="3900" aria-label="Tu intervención" placeholder="Habla o escribe en inglés…">${esc(s.draft)}</textarea>
     <div class="actions">${button('● Grabar','mic','',true)}${button('Enviar','send')}${button('Silenciar','stop')}</div>
     <small>${db.preview?'Revisa la transcripción antes de enviar.':'Pulsa de nuevo para enviar la grabación.'} · Enter para enviar</small>
+    <p class="voice-latency" id="voice-latency-status" role="status" hidden></p>
     ${pendingSpeechLine}
     <details><summary>Me he quedado en blanco</summary>
     <p>${esc(s.hint)}</p><input id="question" maxlength="500" placeholder="¿Cómo digo «aplazar»?" aria-label="Pregunta a Sam">
@@ -3142,6 +3272,145 @@ function citationsBlock(meta) {
       ${ref.href ? `<a class="turn-link" href="${esc(ref.href)}">Abrir turno ${Number.isInteger(Number(ref.turn)) ? Number(ref.turn) + 1 : ''}</a>` : ''}
     </li>`).join('')}</ol>${warning}</div>`;
 }
+async function ensureVoiceStatus() {
+  if (voiceData || voiceLoading) return;
+  voiceLoading = true;
+  try {
+    voiceData = await fetchJson('/api/studio/voice');
+    voiceFailed = '';
+  } catch (error) {
+    voiceFailed = error.message || 'No se pudo consultar el estado de las voces.';
+  } finally {
+    voiceLoading = false;
+    if (route() === 'settings') render();
+  }
+}
+function voiceReasonLabel(reason) {
+  const reasons = {
+    piper_not_installed: 'no instalado', piper_model_missing: 'falta el modelo local',
+    kokoro_not_installed: 'no instalado', kokoro_model_missing: 'faltan los pesos locales',
+    kokoro_voices_missing: 'faltan las voces locales', kokoro_unavailable: 'no disponible',
+    piper_unavailable: 'no disponible', not_requested: 'motor no incluido en la prueba'
+  };
+  return reasons[reason] || reason || 'no disponible';
+}
+function voiceCount(n, one, many) {
+  return Number(n) === 1 ? '1 ' + one : Number(n) + ' ' + many;
+}
+function voiceLatencyGroupHtml(title, group, note = '') {
+  if (!group) return '';
+  const samples = Number(group.samples || 0);
+  const failures = Number(group.failures || 0);
+  if (!samples && !failures) return '';
+  const head = [
+    voiceCount(samples, 'muestra', 'muestras'), 'mediana ' + formatVoiceMs(group.median_ms),
+    'percentil 95 ' + formatVoiceMs(group.p95_ms),
+    voiceCount(failures, 'fallo', 'fallos')
+  ].join(' · ');
+  const stages = group.stages || {};
+  const stageBits = Object.keys(VOICE_STAGE_LABELS).map(key => {
+    const item = stages[key];
+    return item && item.samples ? VOICE_STAGE_LABELS[key] + ' ' + formatVoiceMs(item.median_ms) : '';
+  }).filter(Boolean).join(' · ');
+  const coldBits = [];
+  for (const [label, item] of [['frío', group.cold], ['preparado', group.warm]]) {
+    if (!item || (!Number(item.samples) && !Number(item.failures))) continue;
+    coldBits.push(label + ': ' + voiceCount(item.samples || 0, 'muestra', 'muestras') +
+      ', mediana ' + formatVoiceMs(item.median_ms) + ', p95 ' + formatVoiceMs(item.p95_ms) +
+      ', ' + voiceCount(item.failures || 0, 'fallo', 'fallos'));
+  }
+  return `<div class="voice-metric-group"><b>${esc(title)}</b>` +
+    (note ? ' <small>' + esc(note) + '</small>' : '') +
+    `<p>${esc(head)}</p>` +
+    (stageBits ? `<p><small>${esc(stageBits)}</small></p>` : '') +
+    (coldBits.length ? `<p><small>${esc(coldBits.join(' · '))}</small></p>` : '') + '</div>';
+}
+function voiceEngineLine(name, item) {
+  const data = item || {};
+  const label = name === 'piper' ? 'Piper' : 'Kokoro';
+  const reason = data.reason ? voiceReasonLabel(data.reason) : '';
+  return `<li><b>${label}</b>${data.default ? ' (predeterminado)' : ''}: ` +
+    `${data.available ? 'disponible' : 'no disponible'}` +
+    (reason ? ' · ' + esc(reason) : '') + ' · sin descargas</li>';
+}
+function voiceComparisonHtml(report) {
+  if (!report) {
+    return `<p class="sub voice-comparison-empty">Comparación local pendiente: ejecuta ` +
+      `<code>python3 scripts/voice_compare.py</code> con los motores que ya tengas instalados. ` +
+      `Los motores ausentes quedan pendientes, sin tiempos atribuidos.</p>`;
+  }
+  const simulated = report.source === 'simulated' || report.mode === 'simulated';
+  const badge = simulated
+    ? '<span class="badge badge-simulated">datos simulados</span>'
+    : '<span class="badge badge-accepted">medición real</span>';
+  const engines = report.engines || {};
+  const rows = ['piper', 'kokoro'].map(name => {
+    const label = name === 'piper' ? 'Piper' : 'Kokoro';
+    const item = engines[name] || {};
+    if (item.status === 'pending') {
+      return `<li><b>${label}</b>: pendiente (${esc(voiceReasonLabel(item.reason))}); sin tiempos atribuidos.</li>`;
+    }
+    if (item.status === 'failed') {
+      return `<li><b>${label}</b>: fallo al medir (${esc(voiceReasonLabel(item.reason))}); sin tiempos atribuidos.</li>`;
+    }
+    const cold = item.cold || {};
+    const warm = item.warm || {};
+    return `<li><b>${label}</b>: ${item.source === 'simulated' ? 'simulado' : 'real'} · ` +
+      `CPU · carga ${formatVoiceMs(item.load_ms)}; frío ` +
+      `${voiceCount(cold.samples || 0, 'muestra', 'muestras')}, ` +
+      `mediana ${formatVoiceMs(cold.median_ms)}, p95 ${formatVoiceMs(cold.p95_ms)}, ` +
+      `${voiceCount(cold.failures || 0, 'fallo', 'fallos')}; preparado ` +
+      `${voiceCount(warm.samples || 0, 'muestra', 'muestras')}, ` +
+      `mediana ${formatVoiceMs(warm.median_ms)}, p95 ${formatVoiceMs(warm.p95_ms)}, ` +
+      `${voiceCount(warm.failures || 0, 'fallo', 'fallos')}.</li>`;
+  }).join('');
+  const pending = Array.isArray(report.pending_engines) && report.pending_engines.length
+    ? `<p class="sub">Pendiente documentado: ${esc(report.pending_engines.join(', '))}.</p>` : '';
+  return `<div class="voice-comparison"><p><b>Última comparación local</b> ${badge}` +
+    (simulated ? ' <small>No sirve para elegir voz</small>' : '') + '.</p>' +
+    `<ul class="voice-engines">${rows}</ul>${pending}</div>`;
+}
+function voiceStatusCard() {
+  if (voiceFailed) {
+    return `<section class="card voice-panel" id="voice-panel"><h2>Voz y tiempos de respuesta</h2>` +
+      `<p class="observation-warning" role="status">${esc(voiceFailed)}</p>` +
+      button('Reintentar estado de voces', 'voice-refresh') + '</section>';
+  }
+  if (!voiceData) {
+    return `<section class="card voice-panel" id="voice-panel"><h2>Voz y tiempos de respuesta</h2>` +
+      '<p class="sub">Consultando voces locales y tiempos…</p></section>';
+  }
+  const voice = voiceData.voice || {};
+  const engines = voice.engines || {};
+  const latency = voiceData.latency || {};
+  const sources = latency.sources || {};
+  const groups = [
+    voiceLatencyGroupHtml('Mediciones reales', sources.real),
+    voiceLatencyGroupHtml('Datos simulados (ejemplo, no válidos para elegir voz)', sources.simulated)
+  ].filter(Boolean).join('');
+  const latencyHtml = groups || '<p class="sub">Todavía no hay mediciones de latencia. Se miden al terminar una grabación y empezar a sonar la respuesta.</p>';
+  const selected = voice.selected === 'kokoro' ? 'Kokoro' : 'Piper';
+  return `<section class="card voice-panel" id="voice-panel">
+    <h2>Voz y tiempos de respuesta</h2>
+    <p class="sub">Elige una voz agradable sin empeorar la espera entre tu última palabra y el primer sonido. El diagnóstico guarda solo duraciones: sin audio, sin tu texto y sin credenciales.</p>
+    <ul class="voice-engines">${voiceEngineLine('piper', engines.piper)}${voiceEngineLine('kokoro', engines.kokoro)}</ul>
+    <p class="sub">Voz seleccionada: <b>${selected}</b>${voice.explicit_choice ? '' : ' (predeterminada)'}. Se mantiene Piper hasta tener una comparación real y una elección explícita. No se instalan motores ni se descargan pesos. ${voice.local_voice_available ? '' : 'Sin voz local se conserva el modo escrito.'}</p>
+    <h3>Espera técnica por fase</h3>
+    ${latencyHtml}
+    <h3>Comparación local Piper / Kokoro</h3>
+    ${voiceComparisonHtml(voiceData.comparison)}
+    <details class="voice-guide"><summary>Guía de escucha manual reproducible</summary>
+      <p>Compara las mismas frases cortas, largas, preguntas y cifras, en frío y con el motor preparado.</p>
+      <ol>
+        <li><b>Inteligibilidad:</b> se entiende cada palabra sin mirar el texto.</li>
+        <li><b>Entonación:</b> acentos, preguntas y ritmo suenan naturales.</li>
+        <li><b>Fatiga:</b> tras varias frases seguidas apetece seguir escuchando.</li>
+      </ol>
+      <p class="sub">Procedimiento completo en ${esc(voiceData.guide?.path || 'docs/voice-listening-guide.md')}. Ejecuta <code>python3 scripts/voice_compare.py</code> para medir en local.</p>
+    </details>
+    ${button('Actualizar estado de voces', 'voice-refresh')}
+  </section>`;
+}
 function settings() {
   const memories = Array.isArray(db.memories) ? db.memories : [];
   const legacyNote = typeof db.notes === 'string' && db.notes.trim()
@@ -3171,6 +3440,7 @@ function settings() {
     <small>La nota general también aparece arriba como recuerdo editable y borrable.</small>
     <label><input id="auto" type="checkbox" ${db.audio?'checked':''}> Leer las respuestas en voz alta</label>
     <label><input id="preview" type="checkbox" ${db.preview?'checked':''}> Revisar la transcripción antes de enviarla</label>
+    ${voiceStatusCard()}
     ${button('Guardar','settings','',true)}</div>
     <p>El estudio guarda tu conversación en curso, las revisiones, las expresiones y las preferencias en el servidor local. El audio se procesa localmente. El texto se envía al modelo configurado. Sam recibe solo el contexto personal seleccionado y acotado; nunca toda la base.</p>
     <p>La grabación termina automáticamente a los 90 segundos. Puedes encadenar tantos turnos como quieras. Para pedir una pista en español, escribe en el desplegable de ayuda.</p>
@@ -3200,6 +3470,7 @@ function render() {
   $('view').innerHTML = '<fieldset id="panel">'+(Object.hasOwn(pages,page)?pages[page]:home)()+'</fieldset>';
   $('panel').disabled = busy;
   if ($('log')) $('log').scrollTop = $('log').scrollHeight;
+  renderVoiceLatencyStatus();
   if (route()==='progress') {
     const target = document.querySelector('.turn-target');
     if (target) requestAnimationFrame(()=>target.scrollIntoView({block:'center'}));
@@ -3207,6 +3478,7 @@ function render() {
   }
   if (route()==='home') { void ensureNext(); scheduleDueRefresh(); }
   else { clearTimeout(dueRefreshTimer); dueRefreshTimer = null; }
+  if (route()==='settings' && !voiceData && !voiceLoading && !voiceFailed) void ensureVoiceStatus();
   if (route()==='chat' && db.current && db.current.tutor) void ensureTutorPlan();
   if (route()==='recall') void ensureRecall();
   if (route()==='practice' && hashParams().get('activity')) {
@@ -3365,10 +3637,25 @@ async function send(s) {
   const line = s.draft.trim();
   if (line.length>4000) throw Error('Acorta la respuesta a 4000 caracteres.');
   if (!line) throw Error('Graba o escribe una respuesta.');
+  const trace = voiceTrace;
+  if (trace) trace.mark('llm_start');
   const lines = [...s.lines,line];
-  const reply = await request('reply',{session:s.session,kind:s.target?'Repaso':s.kind,lines,
-    role:s.role,tutor:s.tutor,goal:s.goal});
-  if (reply.text.length>4000) throw Error('Respuesta demasiado larga. Intenta reformular la pregunta.');
+  let reply;
+  try {
+    reply = await request('reply',{session:s.session,kind:s.target?'Repaso':s.kind,lines,
+      role:s.role,tutor:s.tutor,goal:s.goal});
+  } catch (error) {
+    finishVoiceTraceFailure(trace, (error && (error.code || error.name)) || 'llm_failed');
+    throw error;
+  }
+  if (reply.text.length>4000) {
+    finishVoiceTraceFailure(trace, 'reply_too_long');
+    throw Error('Respuesta demasiado larga. Intenta reformular la pregunta.');
+  }
+  if (trace) {
+    trace.mark('llm_done');
+    voiceTraceMeta = {trace, modelMs: reply.ms};
+  }
   cancelDraftSave();
   const now = Date.now();
   s.lines.push(line,reply.text);
@@ -3406,7 +3693,11 @@ async function send(s) {
     render();
     throw error;
   }
-  if (route()==='chat' && db.audio) speak(reply.text);
+  if (route()==='chat' && db.audio) speak(reply.text, trace || null);
+  else if (trace && voiceTrace === trace) {
+    voiceTrace = null;
+    voiceTraceMeta = null;
+  }
 }
 function jobId() {
   return crypto.randomUUID().replaceAll('-','');
@@ -3700,8 +3991,21 @@ async function mic(s) {
     recorder = new MediaRecorder(stream);
     recorder.ondataavailable = e=>chunks.push(e.data);
     recorder.onstop = ()=>run(async()=>{
+      const trace = beginVoiceTrace();
+      if (trace) trace.mark('record_end');
       render();
-      const result = await request('listen',new Blob(chunks,{type:chunks[0]?.type || 'audio/webm'}));
+      let result;
+      try {
+        result = await request('listen',new Blob(chunks,{type:chunks[0]?.type || 'audio/webm'}));
+      } catch (error) {
+        finishVoiceTraceFailure(trace, (error && (error.code || error.name)) || 'stt_failed');
+        throw error;
+      }
+      if (trace) {
+        const sttAt = trace.mark('stt_done');
+        // Sin revisión previa se envía en el acto: el hueco manual es 0.
+        if (!db.preview) trace.mark('llm_start', sttAt);
+      }
       const text = result.text || '';
       const emptyDraft = !String(s.draft || '').trim();
       s.draft = [s.draft,text].filter(Boolean).join(' ');
@@ -4344,6 +4648,11 @@ async function act(action,id) {
       notice('Recuerdo borrado. Sam ya no lo recibirá.');
       return render();
     }
+    case 'voice-refresh':
+      voiceData = null;
+      voiceFailed = '';
+      voiceLoading = false;
+      return render();
     case 'settings':
       if ($('model')) db.model=$('model').value;
       db.notes=$('notes').value.trim();db.audio=$('auto').checked;db.preview=$('preview').checked;
