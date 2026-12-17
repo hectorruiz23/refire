@@ -31,11 +31,16 @@ estimada y las evidencias que la justifican; sin audio ofrece práctica escrita 
 si el tiempo no permite ninguna actividad, deja elegir libremente. Progreso
 explica qué ha cambiado con ejemplos y límites en repertorio, precisión, interacción,
 coherencia y fluidez: separa el conteo observado de la lectura cualitativa, compara
-ventanas equivalentes de la misma modalidad, indica el denominador de cada tasa y excluye
-los turnos del interlocutor. La fluidez solo usa audio grabado del alumno y se abstiene
-sin muestra acústica; una práctica escrita no cuenta como muestra oral. Desde cada ejemplo
-se abre la evidencia y se vuelve al mismo periodo seleccionado. No asigna niveles
-oficiales ni traduce recuentos a porcentajes del C1. En cada revisión
+ventanas equivalentes del mismo tipo de tarea y la misma modalidad, indica el denominador
+de cada tasa y excluye los turnos del interlocutor. La fluidez solo usa audio grabado del
+alumno con medición válida, agrega palabras y tiempo en totales ponderados, separa
+velocidad y continuidad y muestra unidades, fecha, duración y tamaño de muestra; se
+abstiene sin muestra acústica y una práctica escrita o una sesión antigua sin datos
+acústicos no cuenta como muestra oral. Puedes filtrar por tipo de tarea y modalidad,
+inspeccionar cada turno con su medición y ver qué falta para comparar; una pausa no se
+interpreta como bloqueo ni una velocidad alta como C1. Desde cada ejemplo se abre la
+evidencia y se vuelve al mismo periodo seleccionado. No asigna niveles oficiales ni
+traduce recuentos a porcentajes del C1. En cada revisión
 puedes ver la cita en contexto —tipo, frase original, turno anterior y propuesta—,
 corregir una transcripción, aceptar, descartar o deshacer una sugerencia y marcar un
 fallo del reconocimiento. Solo las observaciones válidas y vigentes cuentan para el

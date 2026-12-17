@@ -418,3 +418,41 @@ tiempo disponible cambia la propuesta sin migraciones.
   motivo, referencias de evidencia y alternativas; permite filtrar por tiempo
   (`#home?minutes=…`) y marcar `#home?audio=0` para ver la opción escrita. Si
   ninguna actividad encaja ofrece «Elegir libremente» hacia Practicar.
+
+
+## Comparación de fluidez en situaciones similares (RF-35)
+
+`lib/fluency.py` construye la agregación ponderada que consume `lib/progress.py`;
+no añade tablas ni estado propio. La muestra se recalcula desde
+`speech_measurements` en cada lectura.
+
+- **Dimensión `fluency`**: conserva los campos de RF-26 y añade `speed`,
+  `continuity`, `units`, `dates`/`from`/`to`, `duration`, `uncertainty`,
+  `fluency_sample_size`, `excluded`, `missing_acoustic` y los desgloses
+  `task_type_comparisons`/`by_task_type` y `modality_comparisons`/`by_modality`.
+  Las tasas salen de totales de palabras y tiempo; no se promedian tasas.
+- **Filtros**: `GET /api/studio/progress` (y `/api/studio/fluency`) acepta además
+  `task_type` (alias `kind`, `tipo`, `tipo_tarea`) como filtro abierto por tipo de
+  tarea. El documento incluye `task_type`, `task_type_label`, `task_types` y
+  `task_type_options`; las ventanas equivalentes se calculan dentro del mismo tipo
+  de tarea y modalidad seleccionados.
+- **Exclusiones**: solo entran turnos `user` grabados con medición válida y
+  vigente. Los turnos escritos, el audio del interlocutor, las mediciones con
+  `quality != ok` (`silence`, `truncated`, etc.), los turnos deshechos y las
+  sesiones sin datos acústicos quedan fuera de la muestra; `missing_acoustic`
+  enumera estas últimas y explica qué falta.
+- **Edición y deshacer**: al guardar el estado, editar solo el texto de un turno
+  recalcula palabras y tasas con `speech.accepted` y conserva las duraciones y
+  silencios de la medición anterior. Si la lista de turnos encoge (deshacer), la
+  medición del turno eliminado no se reasigna a otro turno y se borra de
+  `speech_measurements`.
+- **Incertidumbre y límites**: `uncertainty` indica cuándo la muestra es
+  orientativa (menos de 2 turnos, menos de 10 s útiles o versiones mezcladas);
+  `continuity` declara `blockage_inferred = false` y `speed` declara
+  `level = null`/`c1_equivalent = null`. La interfaz separa «Velocidad» y
+  «Continuidad», muestra unidades, fecha, duración y tamaño de muestra, permite
+  filtrar por tipo de tarea y modalidad y enlaza cada ejemplo con su turno.
+- **Grabación del estudio**: el chat muestra bajo cada turno grabado la medición
+  local (`speechSummaryText`) y, en la revisión previa, la medición pendiente de
+  enviar. El texto aceptado manda al guardar y las tasas se actualizan sin volver
+  a analizar el audio.
