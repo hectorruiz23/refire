@@ -139,6 +139,19 @@ MIGRATIONS = {
             PRIMARY KEY (session_id, position)
         )
         """,
+        # RF-36: referencia oral inicial opcional. El detalle de tareas,
+        # muestras y evaluación validada vive en ``data`` (JSON).
+        """
+        CREATE TABLE oral_evaluations (
+            id TEXT PRIMARY KEY,
+            status TEXT NOT NULL,
+            rubric_version TEXT NOT NULL,
+            data TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1)
+        )
+        """,
     ),
 }
 
@@ -419,6 +432,15 @@ class StudioStore:
                 "created_at INTEGER NOT NULL, "
                 "updated_at INTEGER NOT NULL, "
                 "PRIMARY KEY (session_id, position))"
+            )
+            # RF-36: referencia oral inicial en bases anteriores, sin subir
+            # SCHEMA_VERSION (igual que job_meta y speech_measurements).
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS oral_evaluations ("
+                "id TEXT PRIMARY KEY, status TEXT NOT NULL, "
+                "rubric_version TEXT NOT NULL, data TEXT NOT NULL, "
+                "created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, "
+                "version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1))"
             )
             # RF-24: evidencias trazables de recuperación de expresiones y
             # metadatos opcionales en sesiones/tarjetas sin cambiar SCHEMA_VERSION.
@@ -1573,9 +1595,120 @@ class StudioStore:
             cursor = conn.execute("DELETE FROM evidence WHERE id = ?", (evidence_id,))
             return cursor.rowcount > 0
 
+    # --- referencia oral inicial (RF-36) ----------------------------------
+
+    ORAL_STATUSES = ("in_progress", "paused", "failed", "completed", "skipped")
+
+    @staticmethod
+    def _oral_evaluation_row(conn, evaluation_id):
+        return conn.execute(
+            "SELECT * FROM oral_evaluations WHERE id = ?", (evaluation_id,)
+        ).fetchone()
+
+    @staticmethod
+    def _oral_evaluation_out(row) -> dict:
+        item = dict(row)
+        raw = item.pop("data", "{}")
+        try:
+            data = json.loads(raw) if raw else {}
+        except (TypeError, json.JSONDecodeError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        data.update({
+            "id": item["id"],
+            "status": item["status"],
+            "rubric_version": item["rubric_version"],
+            "created_at": item["created_at"],
+            "updated_at": item["updated_at"],
+            "version": item["version"],
+        })
+        return data
+
+    def _save_oral_evaluation(self, conn, data: dict, expected_version=None) -> dict:
+        if not isinstance(data, dict):
+            raise InvalidRecord("La evaluación oral debe ser un objeto.")
+        evaluation_id = data.get("id")
+        if evaluation_id is None:
+            evaluation_id = uuid.uuid4().hex
+        evaluation_id = _identifier(evaluation_id, "id")
+        existing = self._oral_evaluation_row(conn, evaluation_id)
+        status = data.get("status", "in_progress")
+        if status not in self.ORAL_STATUSES:
+            raise InvalidRecord("El estado de la evaluación oral no es válido.")
+        rubric_version = _text(data.get("rubric_version"), "rubric_version", "rf-36.1")
+        payload = dict(data)
+        for key in ("id", "status", "rubric_version", "created_at", "updated_at",
+                    "version"):
+            payload.pop(key, None)
+        try:
+            encoded = json.dumps(payload, ensure_ascii=False)
+        except (TypeError, ValueError) as exc:
+            raise InvalidRecord("La evaluación oral debe ser JSON válido.") from exc
+        if existing is None:
+            if expected_version is not None and int(expected_version) != 0:
+                raise VersionConflict("oral_evaluation", evaluation_id, expected_version, None)
+            created_at = _timestamp(data.get("created_at"))
+            updated_at = _timestamp(data.get("updated_at"), created_at)
+            conn.execute(
+                "INSERT INTO oral_evaluations (id, status, rubric_version, data, "
+                "created_at, updated_at, version) VALUES (?, ?, ?, ?, ?, ?, 1)",
+                (evaluation_id, status, rubric_version, encoded, created_at, updated_at),
+            )
+            return {"id": evaluation_id, "status": "created", "version": 1}
+        current = existing["version"]
+        if expected_version is not None and int(expected_version) != current:
+            raise VersionConflict(
+                "oral_evaluation", evaluation_id, expected_version, current
+            )
+        updated_at = _timestamp(data.get("updated_at"))
+        conn.execute(
+            "UPDATE oral_evaluations SET status = ?, rubric_version = ?, data = ?, "
+            "updated_at = ?, version = ? WHERE id = ? AND version = ?",
+            (status, rubric_version, encoded, updated_at, current + 1,
+             evaluation_id, current),
+        )
+        return {"id": evaluation_id, "status": "updated", "version": current + 1}
+
+    def save_oral_evaluation(self, data: dict, expected_version=None) -> dict:
+        """Crea o actualiza una evaluación de referencia oral (RF-36)."""
+        try:
+            with self._write() as conn:
+                return self._save_oral_evaluation(conn, data, expected_version)
+        except sqlite3.IntegrityError as exc:
+            raise InvalidRecord(str(exc)) from exc
+
+    def get_oral_evaluation(self, evaluation_id=None):
+        """La evaluación indicada o, sin id, la más reciente."""
+        with self._read() as conn:
+            if evaluation_id is None:
+                row = conn.execute(
+                    "SELECT * FROM oral_evaluations "
+                    "ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT 1"
+                ).fetchone()
+            else:
+                row = self._oral_evaluation_row(conn, evaluation_id)
+            return self._oral_evaluation_out(row) if row is not None else None
+
+    def list_oral_evaluations(self) -> list[dict]:
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT * FROM oral_evaluations "
+                "ORDER BY updated_at DESC, created_at DESC, id DESC"
+            ).fetchall()
+            return [self._oral_evaluation_out(row) for row in rows]
+
+    def delete_oral_evaluation(self, evaluation_id: str) -> bool:
+        with self._write() as conn:
+            cursor = conn.execute(
+                "DELETE FROM oral_evaluations WHERE id = ?", (evaluation_id,)
+            )
+            return cursor.rowcount > 0
+
     def clear_state(self) -> None:
         """Vacía todas las tablas del estudio en una sola transacción."""
         with self._write() as conn:
+            conn.execute("DELETE FROM oral_evaluations")
             conn.execute("DELETE FROM evidence")
             conn.execute("DELETE FROM job_meta")
             conn.execute("DELETE FROM jobs")

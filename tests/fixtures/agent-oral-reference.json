@@ -1,0 +1,82 @@
+{
+  "version": 1,
+  "rubric_version": "rf-36.1",
+  "dimensions": [
+    {
+      "dimension": "repertoire",
+      "level": "B2",
+      "confidence": "medium",
+      "indicators": ["Usa formulaciones claras y algunas estructuras complejas."],
+      "judgments": [
+        {
+          "statement": "El repertorio permite describir el proyecto con claridad.",
+          "level": "B2",
+          "task_id": "interview",
+          "quote": "I led a small project"
+        }
+      ],
+      "limits": "Solo refleja esta muestra."
+    },
+    {
+      "dimension": "precision",
+      "level": "B2",
+      "confidence": "medium",
+      "indicators": ["Control gramatical relativamente alto sin errores graves."],
+      "judgments": [
+        {
+          "statement": "La muestra mantiene el control gramatical.",
+          "level": "B2",
+          "task_id": "interview",
+          "quote": "we delivered it on time"
+        }
+      ],
+      "limits": "No mide pronunciación."
+    },
+    {
+      "dimension": "fluency",
+      "level": null,
+      "confidence": "none",
+      "judgments": [],
+      "limits": "Sin medición acústica local válida."
+    },
+    {
+      "dimension": "interaction",
+      "level": "B2",
+      "confidence": "low",
+      "indicators": ["Responde a la consigna y desarrolla la idea."],
+      "judgments": [
+        {
+          "statement": "Desarrolla una respuesta reconocible a la consigna.",
+          "level": "B2",
+          "task_id": "interview",
+          "quote": "I would plan earlier next time"
+        }
+      ],
+      "limits": "No sustituye una conversación real."
+    },
+    {
+      "dimension": "coherence",
+      "level": "B2",
+      "confidence": "low",
+      "indicators": ["Ordena la idea principal con un cierre claro."],
+      "judgments": [
+        {
+          "statement": "La idea principal y el cierre se siguen con facilidad.",
+          "level": "B2",
+          "task_id": "interview",
+          "quote": "I led a small project and we delivered it on time"
+        }
+      ],
+      "limits": "No puntúa la calidad del contenido."
+    }
+  ],
+  "feedback": [
+    {
+      "task_id": "interview",
+      "quote": "I led a small project",
+      "statement": "Describe un proyecto con un ejemplo concreto; amplía el resultado y tu decisión."
+    }
+  ],
+  "next": "Añade un fallo común y una contrapartida en la explicación técnica.",
+  "summary": "Referencia inicial orientativa basada en una muestra."
+}

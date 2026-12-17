@@ -163,3 +163,31 @@ meter::-webkit-meter-optimum-value{background:var(--accent)}
 .progress-example-speech{display:block;margin:4px 0}
 .progress-evidence-speech{border-left:3px solid var(--accent);margin:8px 0;padding:2px 0 2px 12px}
 .turn-speech{display:block;margin:6px 0 0;color:#555;font-size:13px}
+
+.oral-reference{border-color:var(--accent);background:#fdfcff}
+.oral-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.oral-head h2{margin:0 0 6px}
+.oral-catalog,.oral-task-list,.oral-rubric-list,.oral-judgments,.oral-feedback ul{list-style:none;padding:0;margin:10px 0;display:grid;gap:10px}
+.oral-catalog li,.oral-task-list li{border-left:3px solid var(--lilac);padding:6px 0 6px 12px}
+.oral-catalog p,.oral-task-list p{margin:4px 0}
+.oral-task-row,.oral-dim-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.oral-task-card{border-color:#dcd8ea;background:#fff;margin-top:14px}
+.oral-prompt{background:var(--paper);border-left:3px solid var(--accent);padding:8px 12px;border-radius:8px}
+.oral-checks{display:flex;gap:18px;flex-wrap:wrap;margin:8px 0}
+.oral-checks label{display:flex;align-items:center;gap:6px;margin:0;font-weight:500}
+.oral-status{margin:10px 0 6px}
+.oral-missing,.oral-error,.oral-skipped{margin:10px 0}
+.oral-feedback{border-top:1px dashed var(--edge);margin-top:14px;padding-top:8px}
+.oral-quote{border-left:3px solid var(--accent);margin:4px 0 6px;padding:2px 0 2px 12px;color:var(--ink);font-style:italic}
+.oral-dimensions{align-items:stretch}
+.oral-dim{border-color:#dcd8ea;background:#fff;margin:0}
+.oral-dim h4{margin:0;font-size:17px}
+.oral-confidence,.oral-dim-limits,.oral-metrics,.oral-indicators,.oral-dimension-sample{margin:6px 0}
+.oral-fluency-unmeasured{margin:8px 0}
+.oral-rubric{border-top:1px dashed var(--edge);margin-top:14px;padding-top:4px}
+.oral-saved-response{margin:6px 0;white-space:pre-wrap}
+.oral-saved-speech{display:block;margin:2px 0 6px;color:var(--muted)}
+.oral-sample-detail{border-color:var(--accent);background:#fdfcff}
+.oral-back{margin:0 0 12px}
+.oral-tasks-detail{margin:12px 0}
+.oral-next{margin-top:12px}

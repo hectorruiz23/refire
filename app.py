@@ -23,8 +23,8 @@ from urllib.parse import parse_qs, unquote, urlparse
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from lib import (  # noqa: E402
-    agent, audio, coach, config, reviews, session, shadow, shadow_youtube, speech, srs,
-    store, studio, talk, text, vault,
+    agent, audio, coach, config, oral_reference, reviews, session, shadow,
+    shadow_youtube, speech, srs, store, studio, talk, text, vault,
 )
 
 MAX_BODY = 4 * 1024 * 1024
@@ -217,6 +217,17 @@ class Handler(BaseHTTPRequestHandler):
                         status=_param("status", "estado"),
                     )
                 return self._json(200, {"ok": True, "recurring": payload, **payload})
+            if path in ("/api/studio/oral-reference", "/api/studio/oral",
+                        "/api/studio/reference", "/api/studio/evaluation",
+                        "/api/studio/evaluations", "/api/studio/initial-reference"):
+                query = parse_qs(urlparse(self.path).query)
+                evaluation_id = (
+                    (query.get("evaluation_id") or query.get("id") or [None])[0]
+                )
+                with store.open_studio() as studio_store:
+                    doc = studio.oral_reference_payload(studio_store, evaluation_id)
+                return self._json(200, {"ok": True, "oral_reference": doc,
+                                        "evaluation": doc, **doc})
             if path in ("/api/studio/progress", "/api/studio/evolution",
                         "/api/studio/progress/evolution", "/api/studio/overview"):
                 query = parse_qs(urlparse(self.path).query)
@@ -239,8 +250,10 @@ class Handler(BaseHTTPRequestHandler):
                         from_date=_progress_param("from", "desde"),
                         to_date=_progress_param("to", "hasta"),
                     )
+                    oral_doc = studio.oral_reference_payload(studio_store)
                 return self._json(200, {"ok": True, "progress": payload,
-                                        "evolution": payload, **payload})
+                                        "evolution": payload,
+                                        "oral_reference": oral_doc, **payload})
             if path in ("/api/studio/fluency", "/api/studio/speech/fluency"):
                 query = parse_qs(urlparse(self.path).query)
                 def _fluency_param(*names):
@@ -364,6 +377,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(exc.status, exc.code, exc.detail, counts=exc.counts)
         except studio.StudioError as exc:
             return self._error(exc.status, exc.code, exc.detail)
+        except oral_reference.OralReferenceError as exc:
+            return self._error(exc.status, exc.code, exc.detail, **exc.extra)
         except store.VersionConflict as exc:
             return self._error(409, exc.code, str(exc), entity=exc.entity, key=exc.key,
                                expected=exc.expected, current=exc.current)
@@ -416,6 +431,14 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/talk/end":
                 return self._talk_end()
 
+            if path in ("/api/studio/oral-reference", "/api/studio/oral",
+                        "/api/studio/reference", "/api/studio/evaluation",
+                        "/api/studio/evaluations", "/api/studio/initial-reference"):
+                body = self._json_body()
+                with store.open_studio() as studio_store:
+                    doc = studio.handle_oral_reference(studio_store, body)
+                return self._json(200, {"ok": True, "oral_reference": doc,
+                                        "evaluation": doc, **doc})
             if path == "/api/studio/state":
                 body = self._json_body()
                 with store.open_studio() as studio_store:
@@ -535,6 +558,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(exc.status, exc.code, exc.detail, counts=exc.counts)
         except studio.StudioError as exc:
             return self._error(exc.status, exc.code, exc.detail)
+        except oral_reference.OralReferenceError as exc:
+            return self._error(exc.status, exc.code, exc.detail, **exc.extra)
         except store.VersionConflict as exc:
             return self._error(409, exc.code, str(exc), entity=exc.entity, key=exc.key,
                                expected=exc.expected, current=exc.current)
