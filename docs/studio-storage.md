@@ -120,3 +120,29 @@ conflicto → 409), expondrá los endpoints y migrará `localStorage` (`current.
 `sessions.id`, `lines` → `turns`, `pending[].id` → `jobs.id`, `pending[].session` →
 `sessions.id`). El flujo de `/api/report` no se toca: este módulo no escribe la nota del
 registro ni `srs.json`.
+
+## HTTP y migración de `localStorage` (RF-20)
+
+`app.py` expone las operaciones del almacén para `static/studio.js`:
+
+- `GET /api/studio/state`: devuelve `{"ok": true, "state": <load_state>, "versions": {...}}`.
+  Las versiones incluyen `sessions`, `reviews`, `jobs`, `cards` y `preferences`.
+- `POST /api/studio/state`: cuerpo `{"state": ..., "expected_versions": {...}}`; guarda en
+  una transacción. Un conflicto de versión responde `409 version_conflict`, un estado
+  inválido `422 invalid_state` y un cuerpo demasiado grande `413 too_large`.
+- `POST /api/studio/import`: importa `refire.studio.1` de forma transaccional. Acepta
+  `{"legacy": {...}, "confirm": true|false}` o el documento directo. Si ya hay datos y la
+  copia añade o pisa registros ajenos exige `confirm` (`409 confirmation_required` con los
+  recuentos); reimportar la misma copia es idempotente. Valida tipos, tamaños y límites.
+- `GET /api/studio/export`: descarga un documento con la forma de la copia local, con los
+  mismos identificadores y vencimientos, reimportable.
+- `POST /api/studio/delete`: `{"entity": "session|card|review|job", "id": ...,
+  "expected_version": ...}`; borra de forma explícita.
+- `POST /api/studio/clear`: vacía todas las tablas del estudio en una transacción.
+
+La migración usa los identificadores originales y, para registros antiguos sin `id`,
+huellas SHA-256 deterministas de 32 hex. El cliente conserva `refire.studio.1` intacto,
+marca la copia como verificada sólo después de releer `/api/studio/state` y comparar ids y
+recuentos, y no la reimporta en cada arranque. El borrado explícito deja un marcador
+`cleared` para que la copia antigua tampoco reaparezca. Ante un conflicto o una desconexión
+se muestran opciones de recuperación y se conserva el borrador.

@@ -23,7 +23,8 @@ from urllib.parse import parse_qs, unquote, urlparse
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from lib import (  # noqa: E402
-    agent, audio, coach, config, reviews, session, shadow, shadow_youtube, srs, talk, text, vault,
+    agent, audio, coach, config, reviews, session, shadow, shadow_youtube, srs, store,
+    studio, talk, text, vault,
 )
 
 MAX_BODY = 4 * 1024 * 1024
@@ -169,6 +170,21 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/state":
                 return self._json(200, session.state())
+            if path == "/api/studio/state":
+                with store.open_studio() as studio_store:
+                    payload = studio.state_payload(studio_store)
+                return self._json(200, {"ok": True, **payload})
+            if path == "/api/studio/export":
+                with store.open_studio() as studio_store:
+                    document = studio.export_document(studio_store)
+                body = json.dumps(document, ensure_ascii=False, indent=2).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Disposition", 'attachment; filename="refire.json"')
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return self.wfile.write(body)
             if path == "/api/drills":
                 query = parse_qs(urlparse(self.path).query)
                 pattern = (query.get("pattern") or [None])[0]
@@ -244,6 +260,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._static(path)
         except ApiError as exc:
             return self._error(exc.status, exc.code, exc.detail, **exc.extra)
+        except studio.ImportConfirmationRequired as exc:
+            return self._error(exc.status, exc.code, exc.detail, counts=exc.counts)
+        except studio.StudioError as exc:
+            return self._error(exc.status, exc.code, exc.detail)
+        except store.VersionConflict as exc:
+            return self._error(409, exc.code, str(exc), entity=exc.entity, key=exc.key,
+                               expected=exc.expected, current=exc.current)
+        except store.InvalidRecord as exc:
+            return self._error(422, "invalid_state", str(exc))
         except talk.TalkBusy as exc:
             return self._error(409, "talk_busy", str(exc))
         except talk.TalkUnavailable as exc:
@@ -280,6 +305,27 @@ class Handler(BaseHTTPRequestHandler):
                 return self._talk_turn()
             if path == "/api/talk/end":
                 return self._talk_end()
+
+            if path == "/api/studio/state":
+                body = self._json_body()
+                with store.open_studio() as studio_store:
+                    payload = studio.save_state(studio_store, body)
+                return self._json(200, {"ok": True, **payload})
+            if path == "/api/studio/import":
+                body = self._json_body()
+                with store.open_studio() as studio_store:
+                    payload = studio.import_legacy(studio_store, body)
+                return self._json(200, {"ok": True, **payload})
+            if path == "/api/studio/clear":
+                self._json_body()
+                with store.open_studio() as studio_store:
+                    payload = studio.clear_studio(studio_store)
+                return self._json(200, {"ok": True, **payload})
+            if path == "/api/studio/delete":
+                body = self._json_body()
+                with store.open_studio() as studio_store:
+                    payload = studio.delete_record(studio_store, body)
+                return self._json(200, {"ok": True, **payload})
 
             if path == "/api/scenario":
                 data = self._json_body()
@@ -340,6 +386,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(404, "not_found", path)
         except ApiError as exc:
             return self._error(exc.status, exc.code, exc.detail, **exc.extra)
+        except studio.ImportConfirmationRequired as exc:
+            return self._error(exc.status, exc.code, exc.detail, counts=exc.counts)
+        except studio.StudioError as exc:
+            return self._error(exc.status, exc.code, exc.detail)
+        except store.VersionConflict as exc:
+            return self._error(409, exc.code, str(exc), entity=exc.entity, key=exc.key,
+                               expected=exc.expected, current=exc.current)
+        except store.InvalidRecord as exc:
+            return self._error(422, "invalid_state", str(exc))
         except talk.TalkBusy as exc:
             return self._error(409, "talk_busy", str(exc))
         except talk.TalkReportFailed as exc:
