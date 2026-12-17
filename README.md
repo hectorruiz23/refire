@@ -40,7 +40,15 @@ acústicos no cuenta como muestra oral. Puedes filtrar por tipo de tarea y modal
 inspeccionar cada turno con su medición y ver qué falta para comparar; una pausa no se
 interpreta como bloqueo ni una velocidad alta como C1. Desde cada ejemplo se abre la
 evidencia y se vuelve al mismo periodo seleccionado. No asigna niveles oficiales ni
-traduce recuentos a porcentajes del C1. En cada revisión
+traduce recuentos a porcentajes del C1. Desde Progreso puedes hacer una evaluación
+opcional de referencia oral con cinco tareas reproducibles —entrevista, narración,
+explicación técnica, negociación y debate—, pausarla, omitirla o reanudarla más tarde
+y pasar a práctica libre. Guarda si la respuesta fue hablada y si hubo ayudas; la
+rúbrica `rf-36.1` documenta indicadores observables B2/C1 basados en la tabla 3 del
+MCER. Cada nivel y juicio enlaza una muestra con cita textual exacta: se rechazan las
+citas inventadas o los niveles sin evidencia. Una respuesta escrita deja la fluidez
+oral sin medir; la fluidez solo usa mediciones acústicas locales válidas (M8B) y no
+se infiere del texto ni certifica nivel. En cada revisión
 puedes ver la cita en contexto —tipo, frase original, turno anterior y propuesta—,
 corregir una transcripción, aceptar, descartar o deshacer una sugerencia y marcar un
 fallo del reconocimiento. Solo las observaciones válidas y vigentes cuentan para el
@@ -236,6 +244,7 @@ lib/patterns.py        enum cerrado de patrones
 lib/srs.py             mazo, repetición espaciada, agregados por patrón
 lib/planner.py         planificador determinista de la siguiente práctica (RF-27)
 lib/planner_policy.py  política de prioridad, duraciones y desempates de RF-27
+lib/oral_reference.py  referencia oral inicial opcional y rúbrica MCER (RF-36)
 lib/audio.py           multipart + faster-whisper opcional + pausas en WAV
 lib/speech.py          medición local del habla: voz, pausas y ritmo (docs/speech-metrics.md)
 lib/shadow.py          banco de frases, tomas y llamada al analizador (curvas)

@@ -7,7 +7,7 @@ const button = (label, action, id = '', primary = false) =>
 const tag = text => `<span class="tag">${esc(text)}</span>`;
 const storeKey = 'refire.studio.1';
 const markerKey = 'refire.studio.migration.1';
-let db = {notes:'', history:[], cards:[], audio:true, preview:false, current:null, pending:[], evidence:[], recurring:null, progress:null, planner:null};
+let db = {notes:'', history:[], cards:[], audio:true, preview:false, current:null, pending:[], evidence:[], recurring:null, progress:null, planner:null, oralReference:null};
 let versions = {sessions:{}, reviews:{}, jobs:{}, cards:{}, preferences:0};
 let serverState = null;
 let connection;
@@ -264,6 +264,8 @@ function applyServer(payload) {
       : (payload.evolution && typeof payload.evolution === 'object' ? payload.evolution : null),
     planner: payload.planner && typeof payload.planner === 'object' ? payload.planner
       : (payload.next && typeof payload.next === 'object' ? payload.next : null),
+    oralReference: payload.oral_reference && typeof payload.oral_reference === 'object'
+      ? payload.oral_reference : null,
     unread: false
   };
   progressLoadedKey = null;
@@ -1659,6 +1661,252 @@ function progressEvidenceDetail(doc) {
     '<p class="sub">Abrir una evidencia no cambia el periodo, la modalidad ni el tipo de tarea seleccionados.</p>' +
     '</section>';
 }
+const oralStatusLabels = {
+  not_started: 'Sin empezar', in_progress: 'En curso', paused: 'En pausa',
+  failed: 'Evaluador interrumpido', completed: 'Completada', skipped: 'Omitida'
+};
+const oralTaskStatusLabels = {
+  pending: 'Pendiente', answered: 'Muestra guardada', evaluated: 'Evaluada',
+  skipped: 'Omitida', failed: 'Falló'
+};
+function oralTaskTitle(doc, key) {
+  const task = (doc?.tasks || []).find(item => item.key === key || item.id === key)
+    || (doc?.tasks || []).find(item => item.task_id === key);
+  return task?.title || key || '';
+}
+function oralSampleHref(sample) {
+  const sid = sample?.sample_id || sample?.id;
+  if (!sid) return '#progress';
+  const query = new URLSearchParams();
+  query.set('oral_sample', sid);
+  query.set('back', '#progress');
+  return '#progress?' + query.toString();
+}
+function oralSampleLink(sample, label = 'Ver muestra') {
+  const sid = sample?.sample_id || sample?.id;
+  if (!sid) return '';
+  return '<a class="turn-link oral-sample-link" href="' + esc(oralSampleHref(sample)) + '">' + esc(label) + '</a>';
+}
+function oralQuoteHtml(item) {
+  const sample = item.sample || item || {};
+  const quote = sample.quote || item.quote || '';
+  const title = oralTaskTitle(db.oralReference, sample.task_id || item.task_id);
+  const bits = [title, sample.sample_id || sample.id].filter(Boolean).map(esc).join(' · ');
+  return '<blockquote class="oral-quote" lang="en">' + esc(quote) + '</blockquote>' +
+    '<small>Muestra: ' + bits + ' · ' + oralSampleLink(sample) + '</small>';
+}
+function oralConfidenceText(conf) {
+  if (!conf) return 'Sin muestra';
+  const label = conf.label || conf.level || 'Sin muestra';
+  const reasons = Array.isArray(conf.reasons) ? conf.reasons.join(' ') : '';
+  return label + (reasons ? ' — ' + reasons : '');
+}
+function oralSpeechMetricsText(metrics) {
+  if (!metrics) return '';
+  const bits = [];
+  if (metrics.samples !== undefined) bits.push(String(metrics.samples) + ' medición(es)');
+  if (Number.isFinite(Number(metrics.word_count))) bits.push(String(metrics.word_count) + ' palabras');
+  if (Number.isFinite(Number(metrics.useful_duration_s))) bits.push(formatRate(metrics.useful_duration_s) + ' s útiles');
+  if (Number.isFinite(Number(metrics.words_per_minute))) bits.push(formatRate(metrics.words_per_minute) + ' palabras/min');
+  if (Number.isFinite(Number(metrics.articulation_rate))) bits.push('articulación ' + formatRate(metrics.articulation_rate) + ' palabras/min');
+  if (Number.isFinite(Number(metrics.pause_count))) bits.push(String(metrics.pause_count) + ' pausa(s)');
+  if (Number.isFinite(Number(metrics.pause_duration_s))) bits.push(formatRate(metrics.pause_duration_s) + ' s de pausa');
+  return bits.join(' · ');
+}
+function oralDimensionCard(dim) {
+  const key = dim.key || dim.dimension || '';
+  const level = dim.cefr_level || dim.level || null;
+  const fluencyUnmeasured = key === 'fluency' && !dim.sample && !dim.metrics;
+  const badge = level || (fluencyUnmeasured ? 'Sin medir' : 'Sin nivel');
+  const judgments = Array.isArray(dim.judgments) ? dim.judgments : [];
+  const judgmentHtml = judgments.length
+    ? '<ul class="oral-judgments">' + judgments.map(j =>
+        '<li><p>' + esc(j.statement || '') + (j.level ? ' <span class="badge">' + esc(j.level) + '</span>' : '') + '</p>' + oralQuoteHtml(j) + '</li>').join('') + '</ul>'
+    : '<p class="sub">Sin juicios visibles para esta dimensión.</p>';
+  const indicators = Array.isArray(dim.indicators) && dim.indicators.length
+    ? '<p class="oral-indicators"><small><b>Indicadores observables:</b> ' + dim.indicators.map(esc).join('; ') + '</small></p>' : '';
+  const metricsLine = dim.metrics
+    ? '<p class="oral-metrics"><small><b>Métricas acústicas locales (RF-34/M8B):</b> ' + esc(oralSpeechMetricsText(dim.metrics)) + '. <b>Bloqueo inferido:</b> ' + (dim.metrics.blockage_inferred ? 'sí' : 'no') + ' · <b>Equivalente C1:</b> ' + (dim.metrics.c1_equivalent ?? 'no se asigna') + '.</small></p>'
+    : '';
+  const unmeasured = fluencyUnmeasured
+    ? '<p class="observation-warning oral-fluency-unmeasured" role="status">Fluidez oral sin medir: una respuesta escrita o sin medición acústica local válida no aporta muestra de fluidez oral. No se infiere del texto.</p>'
+    : '';
+  const sampleLine = dim.sample
+    ? '<p class="oral-dimension-sample"><small><b>Muestra:</b> ' + esc(oralTaskTitle(db.oralReference, dim.sample.task_id)) + ' · ' + esc(dim.sample.sample_id || '') + ' · ' + oralSampleLink(dim.sample) + '</small></p>' : '';
+  return '<article class="card oral-dim" data-dimension="' + esc(key) + '" data-level="' + esc(level || '') + '">' +
+    '<div class="oral-dim-head"><h4>' + esc(dim.label || key) + '</h4><span class="badge">' + esc(badge) + '</span></div>' +
+    (dim.cefr_descriptor ? '<p class="sub">' + esc(dim.cefr_descriptor) + '</p>' : '') +
+    '<p class="oral-confidence"><small><b>Confianza:</b> ' + esc(oralConfidenceText(dim.confidence)) + '</small></p>' +
+    metricsLine + unmeasured + sampleLine + indicators + judgmentHtml +
+    (dim.limits ? '<p class="oral-dim-limits"><small><b>Límites:</b> ' + esc(dim.limits) + '</small></p>' : '') +
+    '</article>';
+}
+function oralRubricDetails(doc) {
+  const rubric = doc?.rubric;
+  if (!rubric || !Array.isArray(rubric.dimensions)) return '';
+  const rows = rubric.dimensions.map(dim => {
+    const b2 = dim.b2 || {};
+    const c1 = dim.c1 || {};
+    return '<li><b>' + esc(dim.label || dim.key) + '</b>' +
+      '<p><small><b>B2:</b> ' + esc(b2.descriptor || '') + ' · <i>Observable:</i> ' + esc((b2.observable || []).join('; ')) + '</small></p>' +
+      '<p><small><b>C1:</b> ' + esc(c1.descriptor || '') + ' · <i>Observable:</i> ' + esc((c1.observable || []).join('; ')) + '</small></p>' +
+      '<p><small><b>Límite:</b> ' + esc(dim.limits || '') + '</small></p></li>';
+  }).join('');
+  return '<details class="oral-rubric"><summary>Rúbrica e indicadores B2/C1 (tabla 3 del MCER)</summary>' +
+    '<p class="sub">' + esc(rubric.source || '') + ' · Versión: ' + esc(rubric.version || doc.rubric_version || '') + '</p>' +
+    '<ul class="oral-rubric-list">' + rows + '</ul>' +
+    '<p class="sub">' + esc((rubric.limits || []).join(' ')) + '</p></details>';
+}
+function oralTaskList(doc) {
+  const tasks = Array.isArray(doc.tasks) ? doc.tasks : [];
+  if (!tasks.length) return '';
+  return '<ul class="oral-task-list">' + tasks.map(task => {
+    const sample = task.sample && typeof task.sample === 'object' ? task.sample : null;
+    const meta = [];
+    if (sample) {
+      meta.push(sample.modality === 'spoken' ? 'Respuesta hablada' : 'Respuesta escrita');
+      if (sample.aids) meta.push('con ayuda');
+      if (Number.isFinite(Number(sample.word_count))) meta.push(String(sample.word_count) + ' palabras');
+    }
+    return '<li data-task="' + esc(task.key) + '" data-status="' + esc(task.status || '') + '">' +
+      '<div class="oral-task-row"><b>' + esc(task.title || task.key) + '</b> ' +
+      '<span class="badge">' + esc(oralTaskStatusLabels[task.status] || task.status || '') + '</span>' +
+      (meta.length ? ' <small>' + esc(meta.join(' · ')) + '</small>' : '') + '</div>' +
+      (task.objective ? '<small>' + esc(task.objective) + '</small>' : '') +
+      (sample ? '<p class="oral-saved-response" lang="en">' + esc(sample.text || task.response || '') + '</p>' +
+        (sample.speech?.valid && sample.speech?.quality === 'ok'
+          ? '<small class="oral-saved-speech">' + esc(speechSummaryText(sample.speech)) + '</small>' : '') : '') +
+      '</li>';
+  }).join('') + '</ul>';
+}
+function oralFeedbackHtml(doc) {
+  const items = Array.isArray(doc.feedback) ? doc.feedback : [];
+  if (!items.length) return '';
+  return '<div class="oral-feedback"><h4>Feedback del evaluador</h4><ul>' +
+    items.map(item => '<li><p>' + esc(item.statement || '') + '</p>' + oralQuoteHtml(item) + '</li>').join('') +
+    '</ul></div>';
+}
+function oralSampleDetail(doc) {
+  const sid = hashParams().get('oral_sample');
+  if (!sid) return '';
+  const back = hashParams().get('back');
+  const backHref = typeof back === 'string' && /^#progress(?:\?.*)?$/.test(back) ? back : '#progress';
+  const header = '<div class="actions oral-back"><a class="button" href="' + esc(backHref) + '">Volver</a></div>';
+  let task = null;
+  for (const row of (doc?.tasks || [])) {
+    if (row.sample && (row.sample.sample_id === sid || row.sample.id === sid)) { task = row; break; }
+  }
+  if (!task) {
+    return '<section class="card oral-sample-detail" id="oral-sample-detail">' + header +
+      '<h3>Muestra</h3><p class="sub">No se encontró esa muestra en la evaluación actual.</p></section>';
+  }
+  const sample = task.sample;
+  const speech = sample.speech && sample.speech.valid && sample.speech.quality === 'ok'
+    ? '<p><small><b>Medición acústica local:</b> ' + esc(speechSummaryText(sample.speech)) + '</small></p>' : '';
+  return '<section class="card oral-sample-detail" id="oral-sample-detail" data-sample-id="' + esc(sid) + '">' +
+    header + '<h3>Muestra · ' + esc(task.title || task.key) + '</h3>' +
+    '<p><small><b>Tarea:</b> ' + esc(task.title || task.key) +
+    ' · <b>Modalidad:</b> ' + esc(sample.modality === 'spoken' ? 'hablada' : 'escrita') +
+    ' · <b>Ayudas:</b> ' + (sample.aids ? 'sí' : 'no') +
+    ' · <b>Palabras:</b> ' + esc(String(sample.word_count ?? 0)) + '</small></p>' +
+    '<p class="context" lang="en">' + esc(sample.text || '') + '</p>' + speech + '</section>';
+}
+function oralReferenceSection() {
+  const doc = db.oralReference;
+  const sampleDetail = oralSampleDetail(doc);
+  if (!doc || typeof doc !== 'object') {
+    return sampleDetail + '<section class="card oral-reference" id="oral-reference"><h2>Referencia oral inicial</h2><p class="sub">Cargando evaluación opcional…</p></section>';
+  }
+  const status = doc.status || 'not_started';
+  const tasks = Array.isArray(doc.tasks) ? doc.tasks : [];
+  const missing = Array.isArray(doc.missing_tasks) ? doc.missing_tasks : [];
+  const completed = Array.isArray(doc.completed_tasks) ? doc.completed_tasks : [];
+  const links = '<div class="actions oral-links"><a class="button" href="#home">Hoy</a><a class="button" href="#practice">Practicar</a></div>';
+  const intro = '<p class="sub">Evaluación opcional para fijar una referencia de inglés oral en varias sesiones. Puedes pausar, omitir o pasar a práctica libre cuando quieras. No certifica tu nivel y el feedback aparece después de cada muestra.</p>';
+  const rubricLine = '<p class="sub">Rúbrica: <b>' + esc(doc.rubric_version || '') + '</b> · ' + esc(doc.rubric?.source || '') + '</p>';
+  let body = '';
+  if (status === 'not_started') {
+    const catalog = tasks.map(task => '<li data-task="' + esc(task.key) + '"><b>' + esc(task.title || task.key) + '</b>' +
+      '<p><b>Objetivo:</b> ' + esc(task.objective || '') + '</p>' +
+      '<details><summary>Consigna reproducible</summary><p lang="en">' + esc(task.prompt || '') + '</p>' +
+      '<small>' + esc(task.prompt_id || '') + ' · Rúbrica ' + esc(task.rubric_version || doc.rubric_version || '') + '</small></details></li>').join('');
+    body = '<ol class="oral-catalog">' + catalog + '</ol>' +
+      '<div class="actions">' + button('Empezar evaluación oral', 'oral-start', '', true) + '</div>' + links;
+  } else {
+    const statusLabel = oralStatusLabels[status] || status;
+    let statusBlock = '<p class="oral-status"><b>Estado:</b> ' + esc(statusLabel) +
+      ' · <b>Completadas:</b> ' + esc(String(completed.length)) + ' / ' + esc(String(tasks.length)) +
+      (doc.skipped_tasks?.length ? ' · <b>Omitidas:</b> ' + esc(String(doc.skipped_tasks.length)) : '') + '</p>';
+    if (missing.length && status !== 'skipped') {
+      statusBlock += '<p class="observation-warning oral-missing" role="status">Prueba incompleta: faltan ' +
+        esc(String(missing.length)) + ' tarea(s): ' + esc(missing.map(key => oralTaskTitle(doc, key)).join(', ')) + '.</p>';
+    } else if (status === 'completed') {
+      statusBlock += '<p class="sub">Evaluación completa. Puedes volver a practicar libremente o empezar otra referencia opcional.</p>';
+    } else if (status === 'skipped') {
+      statusBlock += '<p class="observation-warning oral-skipped" role="status">Has omitido la evaluación opcional. Hoy y Practicar siguen disponibles.</p>';
+    }
+    if (doc.error_code) {
+      statusBlock += '<p class="observation-warning oral-error" role="status"><b>El evaluador falló (' + esc(doc.error_code) + '):</b> ' +
+        esc(doc.error_detail || '') + ' El material guardado se conserva; puedes reanudar sin repetir las respuestas.</p>';
+    }
+    let form = '';
+    const current = doc.next_task;
+    const canResume = doc.can_resume || status === 'paused' || status === 'failed';
+    if (status === 'in_progress' && current) {
+      form = '<article class="card oral-task-card" id="oral-current-task" data-task="' + esc(current.key) + '">' +
+        '<div class="oral-task-row"><span class="tag">Tarea pendiente</span><span class="badge">' + esc(oralTaskStatusLabels[current.status] || '') + '</span></div>' +
+        '<h3>' + esc(current.title || current.key) + '</h3>' +
+        '<p><b>Objetivo:</b> ' + esc(current.objective || '') + '</p>' +
+        '<p class="oral-prompt" lang="en">' + esc(current.prompt || '') + '</p>' +
+        '<small>Consigna reproducible: ' + esc(current.prompt_id || '') + ' · Rúbrica ' + esc(current.rubric_version || doc.rubric_version || '') + '</small>' +
+        '<label for="oral-response">Tu respuesta (inglés)</label>' +
+        '<textarea id="oral-response" maxlength="10000" placeholder="Escribe o transcribe aquí tu respuesta en inglés…"></textarea>' +
+        '<div class="oral-checks">' +
+        '<label><input id="oral-spoken" type="checkbox"> Respuesta hablada (la he dicho en voz alta)</label>' +
+        '<label><input id="oral-aids" type="checkbox"> Usé una ayuda</label></div>' +
+        '<p class="sub">Una respuesta escrita aporta evidencia textual y deja la fluidez oral sin medir. La fluidez solo se informa con una medición acústica local válida.</p>' +
+        '<div class="actions">' + button('Guardar muestra y evaluar', 'oral-submit', '', true) +
+        button('Pausar', 'oral-pause') + button('Omitir tarea', 'oral-skip-task') + '</div></article>';
+    } else if (status === 'paused' || status === 'failed' || canResume) {
+      form = '<div class="actions">' + button(status === 'failed' ? 'Reanudar desde el material guardado' : 'Reanudar evaluación', 'oral-resume', '', true) + '</div>';
+    }
+    const hasDimensions = status === 'completed' || (Array.isArray(doc.evaluated_tasks) && doc.evaluated_tasks.length > 0) || Boolean(doc.assessment);
+    const dimensions = hasDimensions && status !== 'skipped'
+      ? '<div class="oral-dimensions grid">' + (doc.dimensions || []).map(oralDimensionCard).join('') + '</div>' : '';
+    const tasksBlock = '<details class="oral-tasks-detail" ' + (status === 'failed' || status === 'paused' ? 'open' : '') + '><summary>Tareas y muestras guardadas (' + esc(String(completed.length)) + '/' + esc(String(tasks.length)) + ')</summary>' +
+      oralTaskList(doc) + '</details>';
+    let actions = '<div class="actions">';
+    if (status === 'completed' || status === 'skipped') {
+      actions += button('Empezar otra evaluación', 'oral-new');
+    } else {
+      actions += button('Pausar', 'oral-pause') + button('Omitir evaluación', 'oral-skip');
+    }
+    actions += '</div>';
+    body = statusBlock + form + oralFeedbackHtml(doc) + dimensions + tasksBlock + actions + links;
+    if (doc.assessment?.next) {
+      body += '<p class="oral-next"><b>Siguiente paso:</b> ' + esc(doc.assessment.next) + '</p>';
+    }
+  }
+  return sampleDetail + '<section class="card oral-reference" id="oral-reference" data-status="' + esc(status) + '">' +
+    '<div class="oral-head"><h2>Referencia oral inicial</h2><span class="badge">Opcional · ' + esc(oralStatusLabels[status] || status) + '</span></div>' +
+    intro + rubricLine + body + oralRubricDetails(doc) + '</section>';
+}
+
+async function oralPost(payload) {
+  try {
+    const result = await fetchJson('/api/studio/oral-reference', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload)
+    });
+    const doc = result.oral_reference || result.evaluation || result;
+    if (doc && typeof doc === 'object') db.oralReference = doc;
+    return doc;
+  } catch (error) {
+    const doc = error.payload?.oral_reference;
+    if (doc && typeof doc === 'object') db.oralReference = doc;
+    throw error;
+  }
+}
 function progressSummary() {
   const doc = db.progress;
   if (!doc || typeof doc !== 'object') return '<p class="sub">Cargando progreso…</p>';
@@ -1725,6 +1973,9 @@ async function ensureProgress() {
     if (progressFilterKey() !== key) return;
     const doc = payload.progress || payload.evolution || null;
     if (doc && typeof doc === 'object') db.progress = doc;
+    if (payload.oral_reference && typeof payload.oral_reference === 'object') {
+      db.oralReference = payload.oral_reference;
+    }
     progressLoadedKey = key;
     progressFailedKey = null;
   } catch (error) {
@@ -1753,7 +2004,7 @@ function progress() {
   const graph = recent.map(r=>`<div class="trend"><small>${tag(r.kind || 'Práctica')}${when(r.time)}</small>
     <div><meter min="0" max="${Math.max(...recent.map(x=>x.turns))}" value="${r.turns}"></meter>
     <small>${r.turns} turnos · ${r.aids} ayudas</small></div></div>`).join('');
-  return `<h1>Progreso</h1>${backHref ? `<div class="actions recurring-back"><a class="button" href="${esc(backHref)}">Volver al mismo filtro</a></div>` : ''}${progressSummary()}<div class="grid">${stats.map(([n,t])=>`<div class="card"><span class="num">${n}</span>${t}</div>`).join('')}</div>
+  return `<h1>Progreso</h1>${backHref ? `<div class="actions recurring-back"><a class="button" href="${esc(backHref)}">Volver al mismo filtro</a></div>` : ''}${oralReferenceSection()}${progressSummary()}<div class="grid">${stats.map(([n,t])=>`<div class="card"><span class="num">${n}</span>${t}</div>`).join('')}</div>
     ${active.length || allObservations.length ? `<p class="sub">Evidencias vigentes — errores: ${counts.error} · mejoras: ${counts.optional} · transcripciones: ${counts.transcription}. Las descartadas y los fallos de reconocimiento no cuentan para el perfil.</p>` : ''}
     ${graph ? '<details><summary>Últimas sesiones</summary>'+graph+'</details>' : ''}
     <div class="row"><h2>Revisiones de Sam</h2>${button('Evaluación oral','filter','Evaluación')}</div>
@@ -2278,6 +2529,55 @@ async function act(action,id) {
   const s=db.current, c=db.cards[id], [time,index]=String(id).split('-');
   const r=db.history.find(item=>item.time===Number(time));
   switch(action) {
+    case 'oral-start':
+      await oralPost({action:'start', new: id === 'new'});
+      notice('Evaluación oral disponible.');
+      return render();
+    case 'oral-new':
+      await oralPost({action:'start', new:true});
+      notice('Nueva evaluación oral iniciada.');
+      return render();
+    case 'oral-submit': {
+      const task = db.oralReference?.next_task;
+      if (!task) throw Error('No hay una tarea pendiente.');
+      const response = $('oral-response')?.value?.trim() || '';
+      if (!response) throw Error('Escribe o transcribe tu respuesta antes de guardarla.');
+      const spoken = Boolean($('oral-spoken')?.checked);
+      const aids = Boolean($('oral-aids')?.checked);
+      try {
+        await oralPost({action:'submit', task_id: task.key || task.id,
+          response, spoken, aids});
+        notice('Muestra guardada y evaluada.');
+        return render();
+      } catch (error) {
+        render();
+        throw error;
+      }
+    }
+    case 'oral-pause':
+      await oralPost({action:'pause'});
+      notice('Evaluación en pausa. Puedes reanudarla cuando quieras.');
+      return render();
+    case 'oral-resume':
+      try {
+        await oralPost({action:'resume'});
+        notice('Evaluación reanudada.');
+        return render();
+      } catch (error) {
+        render();
+        throw error;
+      }
+    case 'oral-skip':
+      await oralPost({action:'skip', all:true});
+      notice('Evaluación omitida. Hoy y Practicar siguen disponibles.');
+      return render();
+    case 'oral-skip-task': {
+      const task = db.oralReference?.next_task;
+      if (!task) throw Error('No hay una tarea pendiente que omitir.');
+      await oralPost({action:'skip', task_id: task.key || task.id});
+      notice('Tarea omitida.');
+      return render();
+    }
     case 'next-start': {
       const plan = plannerActionById(id);
       if (!plan) throw Error('Esa actividad ya no está disponible. Actualiza la propuesta.');

@@ -456,3 +456,70 @@ no añade tablas ni estado propio. La muestra se recalcula desde
   local (`speechSummaryText`) y, en la revisión previa, la medición pendiente de
   enviar. El texto aceptado manda al guardar y las tasas se actualizan sin volver
   a analizar el audio.
+
+
+## Referencia oral inicial (RF-36)
+
+`lib/oral_reference.py` añade una evaluación **opcional** desde Progreso para
+fijar una referencia de inglés oral en varias sesiones. La tabla
+`oral_evaluations` (`id`, `status`, `rubric_version`, `data` JSON, `created_at`,
+`updated_at`, `version`) se crea al abrir bases anteriores sin subir
+`SCHEMA_VERSION`, igual que `speech_measurements` y `job_meta`. La evaluación
+guardada no altera `load_state()`; `GET /api/studio/state` y
+`GET /api/studio/progress` la exponen en la raíz bajo `oral_reference`.
+
+- **Tareas reproducibles**: cinco consignas fijas con `key`, `title`,
+  `objective`, `prompt`, `prompt_id` (`rf36:<key>:v1`), `prompt_hash`,
+  `rubric_id` y `rubric_version`: `interview` (conversación espontánea /
+  entrevista), `narration` (narración), `explanation` (explicación técnica),
+  `negotiation` (negociación) y `debate` (defensa de una postura). Las consignas
+  no se generan con el modelo y no muestran soluciones antes de la muestra.
+- **Rúbrica**: `cefr-table3`, versión `rf-36.1`, basada en la tabla 3 del MCER
+  del Consejo de Europa (*Qualitative aspects of spoken language use*). Documenta
+  indicadores observables de B2 y C1 para repertorio (`range`), precisión
+  (`accuracy`), fluidez, interacción y coherencia, con sus límites. La confianza
+  es orientativa (`none|low|medium|high`) y explica sus motivos; no certifica
+  nivel ni evalúa pronunciación.
+- **Muestras y sesiones**: cada tarea guarda `response`, `sample` (con
+  `sample_id` determinista, `modality` `spoken|written`, `spoken`, `aids`,
+  `aids_used`, `word_count`, `speech` saneada y `audio_measured`). Una respuesta
+  escrita aporta evidencia textual y nunca crea muestra acústica: la dimensión
+  `fluency` queda `status = "unmeasured"`, `cefr_level = null`, `sample = null`
+  y `abstain = true`. Si la respuesta es hablada, se acepta una medición del
+  contrato M8B (`speech_measurements`) por `session_id`/`turn` o un objeto
+  `speech` saneado con `speech.accepted`; la fluidez solo se informa con
+  mediciones válidas (`quality = "ok"`), con totales ponderados y sin inferir
+  pronunciación ni CEFR desde el texto. `metrics.blockage_inferred` es `false`
+  y `metrics.c1_equivalent` es `null`.
+- **Estados y reanudación**: una evaluación tiene `status`
+  `in_progress|paused|failed|completed|skipped`. `start` reutiliza la evaluación
+  existente salvo `new: true`; `submit` actualiza la tarea y su muestra con id
+  determinista sin duplicar la evaluación ni las tareas; `pause`, `resume`,
+  `skip` (tarea o evaluación completa) y `assess` están disponibles. Una
+  muestra se persiste antes de llamar al evaluador: si el evaluador falla se
+  guarda `status = "failed"` con `error_code`/`error_detail` y la muestra sigue
+  disponible para `resume`. Una prueba incompleta expone `missing_tasks` (ids),
+  `missing_task_details`, `completed_tasks`, `skipped_tasks`, `complete` e
+  `incomplete`. Omitir deja `free_practice.available = true` con enlaces a Hoy
+  (`#home`) y Practicar (`#practice`).
+- **Evaluación validada**: el evaluador (modelo por `coach.structured`, o
+  fixture/doble en tests) devuelve un JSON con dimensiones, juicios y feedback.
+  Antes de guardar se valida contra las muestras: cada juicio visible debe
+  enlazar una muestra válida (`invalid_sample`), cada cita debe ser un fragmento
+  textual exacto de esa muestra (`invalid_quote`, rechaza citas inventadas) y
+  todo nivel B2/C1 necesita evidencia (`level_without_evidence`); la fluidez
+  también exige una muestra con medición acústica válida. Un fallo del modelo se
+  traduce en `evaluator_failed` (502). Cada dimensión guarda `cefr_level`,
+  `sample`/`samples`, `evidence`, `judgments`, `confidence`, `indicators`,
+  `cefr_descriptor` y `limits`. El feedback solo aparece después de guardar la
+  muestra y enlaza su cita.
+- **HTTP e interfaz**: `GET /api/studio/oral-reference` (alias
+  `/api/studio/oral`, `/api/studio/reference`, `/api/studio/evaluation`,
+  `/api/studio/evaluations`) devuelve el documento en `oral_reference` y en la
+  raíz. `POST /api/studio/oral-reference` acepta `action` `start|submit|pause|
+  resume|skip|assess` con `task_id`, `response` (alias `text`/`answer`),
+  `spoken`/`modality`, `aids`/`aids_used` y opcionalmente `session_id`/`turn`.
+  Progreso muestra la sección «Referencia oral inicial» con las cinco tareas,
+  formulario de muestra, faltantes, pausa/omisión/reanudación, práctica libre,
+  dimensiones con nivel/muestra/confianza y feedback; cada juicio enlaza la
+  muestra citada.

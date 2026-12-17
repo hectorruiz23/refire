@@ -11,7 +11,7 @@ import json
 import time
 from collections import OrderedDict
 
-from . import evidence, observations, planner, progress, recurrence, store
+from . import evidence, observations, oral_reference, planner, progress, recurrence, store
 
 MAX_TEXT = 4000
 MAX_LONG_TEXT = 10000
@@ -1150,7 +1150,8 @@ def state_payload(store_obj) -> dict:
     return {"state": state, "versions": versions, "recurring": recurring,
             "progress": evolution, "evolution": evolution,
             "planner": next_practice, "next": next_practice,
-            "fluency": evolution.get("fluency")}
+            "fluency": evolution.get("fluency"),
+            "oral_reference": oral_reference.payload(store_obj)}
 
 
 def _incoming_sessions(state):
@@ -1908,6 +1909,16 @@ def progress_payload(store_obj, *, period=None, modality=None, task_type=None,
 
 # Alias pedido por el nombre del encargo («evolución»).
 evolution_payload = progress_payload
+
+
+def oral_reference_payload(store_obj, evaluation_id=None) -> dict:
+    """Referencia oral inicial opcional (RF-36)."""
+    return oral_reference.payload(store_obj, evaluation_id)
+
+
+def handle_oral_reference(store_obj, body) -> dict:
+    """Acciones de la referencia oral inicial (RF-36)."""
+    return oral_reference.handle(store_obj, body)
 
 
 def card_evidence_payload(store_obj, card_id=None) -> dict:
