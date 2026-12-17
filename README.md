@@ -103,7 +103,13 @@ pestaña a la vez: si otra pestaña guarda antes, verás las opciones de recuper
 borrador se mantiene. Desde Preferencias puedes exportar la copia del servidor o borrarla.
 La exportación contiene las conversaciones. El audio del profesor se procesa localmente
 y el texto se envía al proveedor configurado. El personaje recibe hasta 24 intervenciones
-y la revisión utiliza las últimas 40. Sam recibe también tus notas y objetivos recientes.
+y la revisión utiliza las últimas 40. En Preferencias puedes consultar, añadir, editar y
+borrar los recuerdos de Sam: metas explícitas, notas autorizadas e inferencias personales
+solo tras pedirte confirmación. En modo profesor Sam recibe un contexto acotado por tamaño
+y recencia con esos recuerdos y la evidencia relevante recuperada por id, nunca toda la
+base; las respuestas que citan evidencia enlazan con el turno original. El personaje de
+las escenas no recibe notas ni recuerdos privados. Si preguntas por tu progreso sin una
+muestra comparable, Sam lo reconoce sin inventar una tendencia.
 
 En Preferencias puedes elegir para conversar entre GLM 5.3 Flash (predeterminado), DeepSeek V4.1 Flash o
 Muse Ember 1.1. El estudio se conecta directamente a OpenCode Go con OPENCODE_GO_API_KEY
