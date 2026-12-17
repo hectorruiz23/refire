@@ -174,6 +174,25 @@ class Handler(BaseHTTPRequestHandler):
                 with store.open_studio() as studio_store:
                     payload = studio.state_payload(studio_store)
                 return self._json(200, {"ok": True, **payload})
+            if path in ("/api/studio/next", "/api/studio/planner",
+                        "/api/studio/practice/next", "/api/studio/recommendation"):
+                query = parse_qs(urlparse(self.path).query)
+                def _next_param(*names):
+                    for name in names:
+                        values = query.get(name)
+                        if values and values[0] != "":
+                            return values[0]
+                    return None
+                with store.open_studio() as studio_store:
+                    payload = studio.next_payload(
+                        studio_store,
+                        minutes=_next_param("minutes", "time", "duration",
+                                            "available_minutes", "minutos", "tiempo"),
+                        audio=_next_param("audio", "audio_available", "spoken", "voz"),
+                        now=_next_param("now", "date", "fecha", "today"),
+                    )
+                return self._json(200, {"ok": True, "planner": payload,
+                                        "next": payload, **payload})
             if path == "/api/studio/evidence":
                 with store.open_studio() as studio_store:
                     payload = studio.evidence_payload(studio_store)

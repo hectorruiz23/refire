@@ -364,3 +364,57 @@ sin reprocesar nada.
   (`#library`) y sus patrones recurrentes. Abrir una evidencia conserva el periodo y la
   modalidad en `back`; «Volver al periodo seleccionado» restaura el hash exacto. Con
   historial vacío se muestra «Cómo obtener tu primera muestra» y el enlace a Practicar.
+
+## Priorizar la siguiente práctica (RF-27)
+
+`lib/planner.py` construye una propuesta determinista a partir de la fecha, el
+historial de revisiones, las evidencias vigentes de recuperación, las tarjetas
+vencidas, la disponibilidad de audio y el tiempo elegido (si existe). No llama
+al modelo para ordenar prioridades ni guarda estado propio: se recalcula en
+cada lectura, así que completar un repaso, descartar una evidencia o cambiar el
+tiempo disponible cambia la propuesta sin migraciones.
+
+- **Política aislada**: `lib/planner_policy.py` concentra el orden
+  (`resume`, `review`, `pattern`, `scene`), las duraciones orientativas
+  (`resume`: 5 min, `review`: 3 min, `pattern`: 10 min, `scene`: 10 min), las
+  opciones de tiempo (`5, 10, 15, 20, 30`), el margen para no repetir de
+  inmediato una actividad recién completada (30 min) y los límites de
+  alternativas y referencias. `planner.build(..., policy=Policy(...))` acepta
+  otra política sin tocar la construcción de candidatos.
+- **Orden y desempate**: primero se conserva la opción de reanudar una
+  conversación abierta; después repasos vencidos (`due <= now`), patrones
+  repetidos de RF-25 (con dos o más sesiones y citas vigentes) y finalmente
+  variedad de escenas del catálogo. Los empates se resuelven por vencimiento
+  (más antiguo primero), práctica menos reciente y `id` estable. Una actividad
+  completada dentro del margen reciente se coloca detrás de sus alternativas
+  si existen.
+- **Evidencias**: las referencias solo incluyen evidencias de recuperación
+  `confirmed` y observaciones válidas con decisión `open` o `accepted`; las
+  `pending`, `dismissed`, descartadas, fallos de reconocimiento, ambiguas e
+  inválidas nunca se citan. Cada referencia conserva `id`, `source`
+  (`recovery` u `observation`), tipo, frase, fecha, sesión, turno y cita.
+- **Acciones**: cada acción devuelve `id`, `kind`, `title`, `objective`,
+  `estimated_minutes` (alias `duration_minutes`), `reason` legible en
+  castellano, `evidence_refs`, `mode` (`spoken` o `written`),
+  `written_available` y los campos propios de su tipo (`card_id`/`phrase`,
+  `pattern_key`, `scene_index`/`scene_title`, `session_id`). Sin audio
+  disponible la acción queda en modo `written`, lo indica en el motivo y
+  mantiene una opción escrita.
+- **Tiempo y elección libre**: si hay `minutes`, las acciones cuya duración
+  supera el tiempo elegido salen de `action`/`alternatives` y quedan en
+  `filtered`; si ninguna encaja, `free_choice` es `true` y la acción es
+  `kind = "free"` para elegir libremente una escena o escribir la práctica.
+  El documento incluye además `candidates` (orden completo con `fits`),
+  `order`, `time_options`, `policy`, `now` y `audio_available`.
+- **HTTP**: `GET /api/studio/next` (alias `/api/studio/planner`,
+  `/api/studio/practice/next`, `/api/studio/recommendation`) acepta `minutes`
+  (alias `time`, `duration`, `available_minutes`; entero entre 0 y 600 o vacío
+  para sin límite), `audio` (`1/0`, `true/false`) y `now` (ms o ISO; alias
+  `date`) para fijar el reloj. Devuelve el documento en `planner` y `next` y
+  en la raíz. `GET /api/studio/state` y `GET /api/studio/evidence` incluyen la
+  propuesta por defecto en `planner`/`next` sin cambiar `load_state()`.
+  Valores de tiempo o fecha no válidos responden `400 invalid_query`.
+- **Interfaz**: Hoy muestra «Tu siguiente práctica» con objetivo, duración,
+  motivo, referencias de evidencia y alternativas; permite filtrar por tiempo
+  (`#home?minutes=…`) y marcar `#home?audio=0` para ver la opción escrita. Si
+  ninguna actividad encaja ofrece «Elegir libremente» hacia Practicar.

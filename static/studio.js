@@ -3,11 +3,11 @@ const $ = id => document.getElementById(id);
 const esc = value => String(value ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;')
   .replaceAll('>', '&gt;').replaceAll('"', '&quot;');
 const button = (label, action, id = '', primary = false) =>
-  `<button data-action="${action}" data-id="${id}" class="${primary ? 'primary' : ''}">${label}</button>`;
+  `<button data-action="${esc(action)}" data-id="${esc(id)}" class="${primary ? 'primary' : ''}">${label}</button>`;
 const tag = text => `<span class="tag">${esc(text)}</span>`;
 const storeKey = 'refire.studio.1';
 const markerKey = 'refire.studio.migration.1';
-let db = {notes:'', history:[], cards:[], audio:true, preview:false, current:null, pending:[], evidence:[], recurring:null, progress:null};
+let db = {notes:'', history:[], cards:[], audio:true, preview:false, current:null, pending:[], evidence:[], recurring:null, progress:null, planner:null};
 let versions = {sessions:{}, reviews:{}, jobs:{}, cards:{}, preferences:0};
 let serverState = null;
 let connection;
@@ -28,6 +28,9 @@ let turnTarget = null;
 let progressLoadedKey = null;
 let progressLoading = null;
 let progressFailedKey = null;
+let nextLoadedKey = null;
+let nextLoading = null;
+let nextFailedKey = null;
 const watched = new Set();
 const route = () => location.hash.slice(1).split('?')[0] || 'home';
 const hashParams = () => new URLSearchParams(location.hash.split('?')[1] || '');
@@ -259,10 +262,14 @@ function applyServer(payload) {
     recurring: payload.recurring && typeof payload.recurring === 'object' ? payload.recurring : null,
     progress: payload.progress && typeof payload.progress === 'object' ? payload.progress
       : (payload.evolution && typeof payload.evolution === 'object' ? payload.evolution : null),
+    planner: payload.planner && typeof payload.planner === 'object' ? payload.planner
+      : (payload.next && typeof payload.next === 'object' ? payload.next : null),
     unread: false
   };
   progressLoadedKey = null;
   progressFailedKey = null;
+  nextLoadedKey = null;
+  nextFailedKey = null;
   ensureModel();
 }
 function sessionToLocal(session) {
@@ -743,6 +750,118 @@ function banner(scene, i) {
     <article>${tag(scene.kind + (scene.kind==='Rápidas' ? '  /  Breve' : '  /  8–12 turnos orientativos'))}<h2>${esc(scene.title)}</h2><p>${esc(scene.goal)}</p>
     <div class="actions">${button('▶ &nbsp; Empezar','start',i,true)}${button('Otra escena ↻','shuffle')}</div></article></div>`;
 }
+function planParams() {
+  const params = hashParams();
+  return {
+    minutes: params.get('minutes') ?? params.get('time') ?? '',
+    audio: params.get('audio') ?? ''
+  };
+}
+function planKey() {
+  const params = planParams();
+  if (!params.minutes && !params.audio) return '';
+  return [params.minutes, params.audio].join('|');
+}
+function planQueryString() {
+  const params = planParams();
+  const query = new URLSearchParams();
+  if (params.minutes !== '') query.set('minutes', params.minutes);
+  if (params.audio !== '') query.set('audio', params.audio);
+  return query.toString();
+}
+function planHash(overrides = {}) {
+  const params = {...planParams(), ...overrides};
+  const query = new URLSearchParams();
+  if (params.minutes !== null && params.minutes !== undefined && params.minutes !== '') query.set('minutes', String(params.minutes));
+  if (params.audio !== null && params.audio !== undefined && params.audio !== '') query.set('audio', String(params.audio));
+  const text = query.toString();
+  return '#home' + (text ? '?' + text : '');
+}
+function plannerActionById(id) {
+  const doc = db.planner;
+  if (!doc) return null;
+  const pool = [doc.action, ...(doc.alternatives || []), ...(doc.candidates || []), ...(doc.filtered || [])];
+  return pool.find(action => action && action.id === id) || null;
+}
+function plannerRefsHtml(refs) {
+  if (!Array.isArray(refs) || !refs.length) return '<p class="sub">Sin evidencias confirmadas todavía.</p>';
+  return '<ul class="planner-refs">' + refs.map(ref => {
+    const quote = ref.quote || ref.phrase || '';
+    const label = [ref.kind, ref.phrase && ref.phrase !== quote ? ref.phrase : ''].filter(Boolean).join(' · ');
+    let link = '';
+    const sid = ref.session_id;
+    if (sid) {
+      const query = new URLSearchParams();
+      query.set('session', sid);
+      if (ref.turn !== null && ref.turn !== undefined) query.set('turn', String(ref.turn));
+      link = '<a class="turn-link" href="#progress?' + query.toString() + '">Ver evidencia</a>';
+    } else if (ref.source === 'recovery' || ref.kind) {
+      link = '<a class="turn-link" href="#library">Ver en Mi inglés</a>';
+    }
+    return '<li data-evidence="' + esc(ref.id || '') + '">' +
+      (label ? '<small>' + esc(label) + '</small> ' : '') +
+      (quote ? '<span class="context" lang="en">' + esc(quote) + '</span> ' : '') + link + '</li>';
+  }).join('') + '</ul>';
+}
+function plannerCard() {
+  const doc = db.planner;
+  if (!doc || !doc.action) return '';
+  const action = doc.action;
+  const params = planParams();
+  const times = Array.isArray(doc.time_options) && doc.time_options.length ? doc.time_options : [5, 10, 15, 20, 30];
+  const timeLinks = ['<a class="button' + (params.minutes === '' ? ' primary' : '') + '" href="' + esc(planHash({minutes: ''})) + '">Sin límite</a>']
+    .concat(times.map(n => '<a class="button' + (String(params.minutes) === String(n) ? ' primary' : '') +
+      '" href="' + esc(planHash({minutes: String(n)})) + '">' + esc(String(n)) + ' min</a>'));
+  const audioOff = params.audio === '0' || doc.audio_available === false;
+  const audioLink = audioOff
+    ? '<a class="button" href="' + esc(planHash({audio: ''})) + '">Con audio</a>'
+    : '<a class="button" href="' + esc(planHash({audio: '0'})) + '">Práctica sin audio</a>';
+  const alternatives = Array.isArray(doc.alternatives) ? doc.alternatives : [];
+  const actionButton = action.kind === 'free'
+    ? '<a class="button primary" href="#practice">Elegir libremente</a>'
+    : button(action.kind === 'resume' ? 'Continuar' : action.kind === 'review' ? 'Recuperar de memoria'
+      : action.kind === 'pattern' ? 'Practicar patrón' : 'Empezar escena', 'next-start', action.id, true);
+  return '<section class="card planner-card" id="next-practice" data-kind="' + esc(action.kind) + '" data-mode="' + esc(action.mode || '') + '">' +
+    '<div class="planner-head">' + tag('Tu siguiente práctica') +
+    '<span class="badge">' + esc(action.priority_label || action.kind) + ' · ' + esc(String(action.estimated_minutes ?? 0)) + ' min</span></div>' +
+    '<h2>' + esc(action.title || '') + '</h2>' +
+    '<p><b>Objetivo:</b> ' + esc(action.objective || '') + '</p>' +
+    '<p class="planner-reason"><b>Motivo:</b> ' + esc(action.reason || '') + '</p>' +
+    (audioOff ? '<p class="planner-written observation-warning">Sin audio: la práctica está disponible por escrito.</p>' : '') +
+    (doc.free_choice ? '<p class="sub planner-free">No hay una propuesta que encaje en el tiempo elegido; puedes elegir libremente.</p>' : '') +
+    '<div class="actions planner-main">' + actionButton + '</div>' +
+    '<div class="planner-time"><b>Tiempo disponible</b><div class="actions planner-times" role="group" aria-label="Tiempo disponible">' +
+    timeLinks.join('') + audioLink + '</div></div>' +
+    '<div class="planner-evidence"><h3>Referencias de evidencia</h3>' + plannerRefsHtml(action.evidence_refs || doc.evidence_refs || []) + '</div>' +
+    (alternatives.length ? '<div class="planner-alternatives"><h3>Alternativas</h3><ul>' +
+      alternatives.slice(0, 4).map(alt => '<li><div><b>' + esc(alt.title || '') + '</b> <small>' +
+        esc(String(alt.estimated_minutes ?? 0)) + ' min · ' + esc(alt.reason || '') + '</small></div>' +
+        button('Probar', 'next-start', alt.id) + '</li>').join('') + '</ul></div>' : '') +
+    '</section>';
+}
+async function ensureNext() {
+  if (route() !== 'home') return;
+  const key = planKey();
+  if (nextLoadedKey === key && db.planner) return;
+  if (nextLoading === key) return;
+  if (nextFailedKey === key) return;
+  nextLoading = key;
+  try {
+    const query = planQueryString();
+    const payload = await fetchJson('/api/studio/next' + (query ? '?' + query : ''));
+    if (planKey() !== key) return;
+    const doc = payload.planner || payload.next || payload;
+    if (doc && typeof doc === 'object') db.planner = doc;
+    nextLoadedKey = key;
+    nextFailedKey = null;
+  } catch (error) {
+    nextFailedKey = key;
+    if (!db.planner) notice(error.message || 'No se pudo cargar la siguiente práctica.');
+  } finally {
+    if (nextLoading === key) nextLoading = null;
+    if (route() === 'home' && planKey() === key && nextFailedKey !== key) render();
+  }
+}
 function home() {
   const recommended = db.history.length && db.history.length % 5 === 0
     ? catalog.findIndex(scene=>scene.kind==='Evaluación') + Math.floor(db.history.length/5-1)%3
@@ -751,6 +870,7 @@ function home() {
   const next = due()[0];
   return `<div class="row"><h1>¿Hablamos en inglés?</h1>${button('Hablar con Sam','tutor')}</div>
     <p class="sub">${db.history.length ? 'Tu próximo objetivo · ' + esc(db.history[0].focus) : 'Sam, tu profesor · Empieza con una conversación corta o cuéntame qué quieres practicar.'}</p>
+    ${plannerCard()}
     ${db.current ? '<div class="card row">Tienes una conversación en curso.'+button('Continuar','resume')+'</div>' : ''}
     ${next ? '<div class="row card">Tienes '+due().length+' expresiones para repasar.'+button('Recuperar de memoria','recall',db.cards.indexOf(next),true)+'</div>' : ''}
     ${db.history.length ? button('Practicar el último objetivo →','transfer',db.history[0].time) : ''}
@@ -1538,6 +1658,7 @@ function render() {
     if (target) requestAnimationFrame(()=>target.scrollIntoView({block:'center'}));
     void ensureProgress();
   }
+  if (route()==='home') void ensureNext();
   if ($('filter')) $('filter').onchange = e=>{filter=e.target.value;render();};
   if ($('draft')) {
     $('draft').oninput = e=>{
@@ -1768,6 +1889,11 @@ function applyReviewSlice(payload) {
   if (payload.recurring && typeof payload.recurring === 'object') db.recurring = payload.recurring;
   if (payload.progress && typeof payload.progress === 'object') db.progress = payload.progress;
   else if (payload.evolution && typeof payload.evolution === 'object') db.progress = payload.evolution;
+  if (payload.planner && typeof payload.planner === 'object') {
+    db.planner = payload.planner;
+    nextLoadedKey = planKey() === '' ? '' : null;
+    nextFailedKey = null;
+  }
   progressLoadedKey = null;
   progressFailedKey = null;
   const previous = new Map(db.pending.map(job => [job.id, job]));
@@ -1998,6 +2124,31 @@ async function act(action,id) {
   const s=db.current, c=db.cards[id], [time,index]=String(id).split('-');
   const r=db.history.find(item=>item.time===Number(time));
   switch(action) {
+    case 'next-start': {
+      const plan = plannerActionById(id);
+      if (!plan) throw Error('Esa actividad ya no está disponible. Actualiza la propuesta.');
+      if (plan.kind === 'resume') return go('chat');
+      if (plan.kind === 'review') {
+        const index = db.cards.findIndex(card => card.id === plan.card_id ||
+          (plan.phrase && card.phrase.toLowerCase() === String(plan.phrase).toLowerCase()));
+        if (index < 0) throw Error('Esa expresión ya no está en Mi inglés.');
+        const card = db.cards[index];
+        return tutor(card.cue, 'Recupera la expresión de memoria. Al terminar podrás comprobarla.',
+          {target: card.phrase, hint: card.phrase});
+      }
+      if (plan.kind === 'scene') {
+        const index = Number.isInteger(plan.scene_index) ? plan.scene_index
+          : catalog.findIndex(scene => scene.title === (plan.scene_title || plan.title || '').replace(/^Escena: /, ''));
+        if (!(index >= 0 && index < catalog.length)) throw Error('Esa escena ya no está disponible.');
+        return begin(catalog[index]);
+      }
+      if (plan.kind === 'pattern') {
+        return tutor(plan.opener || "Let's practise a short, natural situation.",
+          plan.objective || plan.reason || 'Practicar un patrón.');
+      }
+      if (plan.kind === 'free') return go('practice');
+      return;
+    }
     case 'start': return begin(catalog[id]);
     case 'shuffle': offset++;return render();
     case 'resume': return go('chat');
@@ -2219,6 +2370,7 @@ window.onhashchange=()=>{
   if (route()!=='chat') silence();
   if (!busy) notice();
   if (route()==='progress') { progressLoadedKey = null; progressFailedKey = null; }
+  if (route()==='home') { nextLoadedKey = null; nextFailedKey = null; }
   render();
   window.scrollTo(0,0);
 };
