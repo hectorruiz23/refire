@@ -645,3 +645,55 @@ estado propio: la repetición y el historial se guardan como nuevas filas de
   `tasks` y su `rubric_version` histórica. Una evaluación parcial, sin audio o
   fallida por el evaluador no borra el historial anterior ni el material
   guardado.
+
+## Actividades guiadas de Practicar (RF-30)
+
+`lib/practice.py` añade tres recorridos en `#practice`: **Reformular**,
+**Explicar sin palabras** y **Rápidas**. Reutilizan los controles comunes del
+estudio (escribir, `Grabar` con `/api/coach/listen`, `Escuchar consigna` con
+`/api/coach/voice`, Enter para enviar y la ayuda «Me he quedado en blanco»). La
+evaluación es local y determinista —sin modelo ni red— para que los tests usen
+dobles y el flujo funcione sin clave. Las consignas viven en el módulo; el
+historial de intentos guarda solo el texto del alumno (nunca la pregunta del
+modelo ni la consigna) para no mezclarlas.
+
+- **Reformular**: cada consigna tiene dos registros (informal y formal, p. ej.
+  desacuerdo con un amigo y con dirección). Cada intento separa `meaning_preserved`
+  / `meaning_changed` de `tone_changed` y `register` frente a `target_register`.
+  El segundo intento se guarda con `previous_attempt_id` y `pair_id`, y la sesión
+  expone `comparison` con `linked_attempt_ids`, `tone_changed` y `meaning_changed`.
+  Se aceptan alternativas naturales mediante marcadores léxicos amplios.
+- **Explicar sin palabras**: cada tarea declara `forbidden` (p. ej. `house` y
+  `bank`). La comprobación usa palabras completas (`evidence.contains_phrase`):
+  `bank` no invalida `banking` ni `banker`; `whole_word_ignored` las lista como
+  admitidas. La sesión indica qué término prohibido apareció como palabra completa
+  y por qué. `POST action: correct` sobre un intento actualiza la transcripción,
+  conserva `original_text` y vuelve a evaluar (también el resto de actividades).
+- **Rápidas**: cada tarea propone tres preguntas independientes. El tiempo de
+  preparación es opcional (`prep_seconds`, 15 s por defecto, 0 para desactivarlo).
+  `skip` registra un intento con `evaluation.skipped = true` y `error = false`, y
+  no incrementa `summary.errors`; un intento respondido insuficiente sí cuenta
+  como error. En el navegador, «Salir» y los cambios de ruta llaman a
+  `stopPracticeTimer()` y `endPracticeRecording(true)`: se limpia el temporizador y
+  se detienen las pistas del micrófono.
+- **Sesiones e intentos**: `practice_sessions` (`id`, `activity`, `task_id`,
+  `status` `open|completed|abandoned`, `data` JSON con `position`, `attempts`,
+  `prep_seconds`, `aids` y `last_hint`, `created_at`, `updated_at`, `version`) se
+  crea al abrir bases anteriores sin subir `SCHEMA_VERSION`. Cada intento guarda
+  `id`, `attempt_number`, `position`, `text`, `original_text`, `corrected`,
+  `skipped`, `previous_attempt_id`, `pair_id`, `evaluation` y `observation`.
+  `summary` (alias `errors`/`skipped`) resume intentos, respondidos, saltados,
+  errores y ayudas.
+- **HTTP**: `GET /api/studio/practice` (alias `/api/studio/activities`) devuelve
+  `activities`, `session`/`practice`, `recent`; con `activity` y `task` crea o
+  retoma la sesión abierta (otra actividad abierta se abandona) y con
+  `session_id` recarga una concreta. `POST /api/studio/practice` acepta
+  `action: start|answer|retry|skip|next|correct|help|complete|abandon`,
+  `session_id` (alias `id`), `task_id`/`task`, `activity`/`kind`, `answer`/`text`,
+  `attempt_id` y `now` (ms o ISO). Errores: `422 invalid_practice`,
+  `404 practice_not_found` y `400 invalid_query`.
+- **Planificador e interfaz**: las tres acciones nuevas (`reformulate`,
+  `explain`, `quick`) se añaden como candidatas con duración orientativa (8, 8 y
+  7 min), campo `activities` en el documento y botones en Hoy y Practicar; se
+  completan por teclado con Enter y se pueden corregir antes de enviar o desde el
+  intento guardado.

@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import evidence as evidence_module
-from . import observations, recurrence
+from . import observations, practice, recurrence
 from .planner_policy import DEFAULT_POLICY, PRIORITY_LABELS, Policy
 
 DAY_MS = 86_400_000
@@ -568,6 +568,29 @@ def _scene_actions(ctx, catalog):
     return actions
 
 
+def _guided_actions(ctx):
+    """Tres actividades guiadas de Practicar (RF-30), disponibles con voz o texto."""
+    policy = ctx["policy"]
+    actions = []
+    for item in practice.planner_activities():
+        kind = item["kind"]
+        action = _action_base(
+            policy, kind, "activity:" + kind,
+            item["title"],
+            item["objective"],
+            "Flexibilidad y espontaneidad: %s" % item["description"],
+            ctx["audio_available"],
+            activity_id=kind,
+            task_id=item["task_id"],
+            task_title=item["task_title"],
+            practice_route="#practice?activity=%s&task=%s" % (kind, item["task_id"]),
+            brief_mode=True,
+            last_practiced_at=0,
+        )
+        actions.append(action)
+    return actions
+
+
 def _free_action(ctx, minutes):
     policy = ctx["policy"]
     audio_available = ctx["audio_available"]
@@ -638,6 +661,7 @@ def build(*, now=None, date=None, history=None, evidence=None, cards=None,
     candidates.extend(_review_actions(ctx))
     candidates.extend(_pattern_actions(ctx))
     candidates.extend(_scene_actions(ctx, catalog))
+    candidates.extend(_guided_actions(ctx))
     # Las acciones recién completadas se colocan detrás de sus alternativas si
     # existen; la política decide el resto del orden y los desempates.
     candidates.sort(key=selected.sort_key)
@@ -645,6 +669,10 @@ def build(*, now=None, date=None, history=None, evidence=None, cards=None,
         action["fits"] = selected.fits(action, minutes_value)
     fitting = [action for action in candidates if action["fits"]]
     filtered = [action for action in candidates if not action["fits"]]
+    activities = [
+        action for action in candidates
+        if action.get("kind") in practice.ACTIVITY_ORDER
+    ]
     if fitting:
         primary = fitting[0]
         alternatives = fitting[1:1 + max(0, int(selected.max_alternatives))]
@@ -666,6 +694,7 @@ def build(*, now=None, date=None, history=None, evidence=None, cards=None,
         "primary": primary,
         "alternatives": alternatives,
         "candidates": candidates,
+        "activities": activities,
         "filtered": filtered,
         "order": [action["id"] for action in candidates],
         "time_options": list(selected.time_options),

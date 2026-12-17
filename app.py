@@ -191,6 +191,27 @@ class Handler(BaseHTTPRequestHandler):
                         now=_recall_param("now"),
                     )
                 return self._json(200, payload)
+            if path in ("/api/studio/practice", "/api/studio/activities"):
+                query = parse_qs(urlparse(self.path).query)
+                def _practice_param(*names):
+                    for name in names:
+                        values = query.get(name)
+                        if values and values[0] != "":
+                            return values[0]
+                    return None
+                new_flag = str(_practice_param("new", "force_new") or "").strip().lower() in (
+                    "1", "true", "yes", "si", "sí"
+                )
+                with store.open_studio() as studio_store:
+                    payload = studio.practice_payload(
+                        studio_store,
+                        activity=_practice_param("activity", "kind"),
+                        task=_practice_param("task", "task_id"),
+                        session_id=_practice_param("session_id", "session", "id"),
+                        now=_practice_param("now", "date"),
+                        new=new_flag,
+                    )
+                return self._json(200, {"ok": True, **payload})
             if path in ("/api/studio/next", "/api/studio/planner",
                         "/api/studio/practice/next", "/api/studio/recommendation"):
                 query = parse_qs(urlparse(self.path).query)
@@ -525,6 +546,11 @@ class Handler(BaseHTTPRequestHandler):
                 with store.open_studio() as studio_store:
                     payload = studio.handle_recall(studio_store, body)
                 return self._json(200, payload)
+            if path in ("/api/studio/practice", "/api/studio/activities"):
+                body = self._json_body()
+                with store.open_studio() as studio_store:
+                    payload = studio.handle_practice(studio_store, body)
+                return self._json(200, {"ok": True, **payload})
 
             if path == "/api/scenario":
                 data = self._json_body()
