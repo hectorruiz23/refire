@@ -295,6 +295,15 @@ def _category(value) -> str:
     return _CATEGORY_ALIASES.get(key, "other")
 
 
+def category_of(item) -> str:
+    """Categoría normalizada de una observación (``error|optional|transcription|other``)."""
+    if isinstance(item, dict):
+        value = item.get("category") or item.get("type") or item.get("kind")
+    else:
+        value = item
+    return _category(value)
+
+
 def evidence(reviews) -> dict:
     """Consulta de evidencias: solo observaciones válidas y vigentes."""
     included = []
@@ -325,11 +334,16 @@ def evidence(reviews) -> dict:
             if not obs["included"]:
                 excluded["invalid"] += 1
                 continue
+            pattern = obs.get("pattern")
+            if not isinstance(pattern, str):
+                pattern = None
             included.append({
                 "id": obs["id"],
+                "evidence_id": obs["id"],
                 "review_id": review.get("id"),
                 "session_id": review.get("session_id"),
                 "category": obs.get("category") or obs.get("type") or obs.get("kind") or "",
+                "pattern": pattern,
                 "original": obs["original"],
                 "quote": obs["original"],
                 "corrected": obs["corrected"],

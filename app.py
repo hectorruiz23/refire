@@ -178,6 +178,26 @@ class Handler(BaseHTTPRequestHandler):
                 with store.open_studio() as studio_store:
                     payload = studio.evidence_payload(studio_store)
                 return self._json(200, {"ok": True, **payload})
+            if path in ("/api/studio/recurring", "/api/studio/recurrent",
+                        "/api/studio/patterns", "/api/studio/observations/recurring",
+                        "/api/studio/observations/patterns"):
+                query = parse_qs(urlparse(self.path).query)
+                def _param(*names):
+                    for name in names:
+                        values = query.get(name)
+                        if values and values[0] != "":
+                            return values[0]
+                    return None
+                with store.open_studio() as studio_store:
+                    payload = studio.recurrence_payload(
+                        studio_store,
+                        window=_param("window", "sessions"),
+                        min_sample=_param("min_sample", "min"),
+                        family=_param("family", "familia"),
+                        pattern=_param("pattern", "patron", "patrón"),
+                        status=_param("status", "estado"),
+                    )
+                return self._json(200, {"ok": True, "recurring": payload, **payload})
             if path in ("/api/studio/cards/evidence", "/api/studio/card/evidence",
                         "/api/studio/recovery", "/api/studio/recoveries"):
                 query = parse_qs(urlparse(self.path).query)

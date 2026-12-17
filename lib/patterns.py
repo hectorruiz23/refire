@@ -53,3 +53,17 @@ def normalize(value) -> tuple[str, str | None]:
         return candidate, None
     warning = "patrón desconocido %r → word-choice" % (raw or "(vacío)")
     return FALLBACK, warning
+
+
+def stable(value) -> str:
+    """Conserva un patrón desconocido en vez de fundirlo en ``FALLBACK``.
+
+    Los alias conocidos se normalizan al enum cerrado. Lo que no sea conocido se
+    guarda tal cual (sin espacios en los extremos) para que dos patrones distintos
+    no se fusionen por semejanza textual.
+    """
+    raw = "" if value is None else str(value).strip()
+    if not raw:
+        return ""
+    canonical, warning = normalize(raw)
+    return canonical if warning is None else raw
