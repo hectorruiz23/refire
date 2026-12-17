@@ -102,6 +102,11 @@ class InvalidQuery(StudioError):
     status = 400
 
 
+class PlannerUnavailable(StudioError):
+    code = "planner_unavailable"
+    status = 500
+
+
 def _now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -1140,13 +1145,28 @@ def state_payload(store_obj) -> dict:
         preferences.get("audio")
         if isinstance(preferences.get("audio"), bool) else True
     )
-    next_practice = planner.build(
-        history=store_obj.list_reviews(status="done"),
-        sessions=store_obj.list_sessions(),
-        evidence=store_obj.list_evidence(),
-        cards=store_obj.list_cards(),
-        audio_available=audio_default,
-    )
+    try:
+        next_practice = planner.build(
+            history=store_obj.list_reviews(status="done"),
+            sessions=store_obj.list_sessions(),
+            evidence=store_obj.list_evidence(),
+            cards=store_obj.list_cards(),
+            audio_available=audio_default,
+        )
+    except Exception as exc:  # noqa: BLE001
+        # El catálogo y el estado siguen disponibles aunque el planificador falle.
+        next_practice = {
+            "ok": False,
+            "error": "planner_unavailable",
+            "detail": str(exc),
+            "action": None,
+            "primary": None,
+            "alternatives": [],
+            "candidates": [],
+            "filtered": [],
+            "evidence_refs": [],
+            "evidence": [],
+        }
     return {"state": state, "versions": versions, "recurring": recurring,
             "progress": evolution, "evolution": evolution,
             "planner": next_practice, "next": next_practice}
@@ -1847,6 +1867,10 @@ def next_payload(store_obj, *, minutes=None, audio=None, now=None) -> dict:
         )
     except ValueError as exc:
         raise InvalidQuery(str(exc)) from exc
+    except StudioError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise PlannerUnavailable(str(exc)) from exc
 
 
 def recurrence_payload(store_obj, *, window=None, min_sample=None, family=None,

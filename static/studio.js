@@ -21,7 +21,7 @@ let saveChain = Promise.resolve();
 const day = 86400000;
 const due = () => db.cards.filter(c => c.due <= Date.now()).sort((a,b) => a.due-b.due);
 const when = t => new Date(t).toLocaleDateString('es-ES',{day:'numeric',month:'short',year:'numeric'});
-let catalog = [], offset = 0, filter = '', busy = false, recorder, timer, player, playback = 0;
+let catalog = [], filter = '', busy = false, recorder, timer, player, playback = 0;
 let draftTimer = null;
 let editingEvidence = null;
 let turnTarget = null;
@@ -31,6 +31,8 @@ let progressFailedKey = null;
 let nextLoadedKey = null;
 let nextLoading = null;
 let nextFailedKey = null;
+let proposalIndex = 0;
+let dueRefreshTimer = null;
 const watched = new Set();
 const route = () => location.hash.slice(1).split('?')[0] || 'home';
 const hashParams = () => new URLSearchParams(location.hash.split('?')[1] || '');
@@ -270,6 +272,7 @@ function applyServer(payload) {
   progressFailedKey = null;
   nextLoadedKey = null;
   nextFailedKey = null;
+  proposalIndex = 0;
   ensureModel();
 }
 function sessionToLocal(session) {
@@ -743,13 +746,6 @@ function go(name) {
   if (route() === name) render();
   else location.hash = name;
 }
-function banner(scene, i) {
-  const paths = Array.from({length:36},(_,j) =>
-    `<path d="M-12 ${155+j} C90 ${175+j*3} 110 ${-130+j*6} 204 ${120+j*3} S310 ${310-j*8} 430 ${105+j*3}"/>`).join('');
-  return `<div class="hero"><svg class="wave" viewBox="0 0 400 320" fill="none" stroke="#7554cc" stroke-width="1.45" aria-hidden="true">${paths}</svg>
-    <article>${tag(scene.kind + (scene.kind==='Rápidas' ? '  /  Breve' : '  /  8–12 turnos orientativos'))}<h2>${esc(scene.title)}</h2><p>${esc(scene.goal)}</p>
-    <div class="actions">${button('▶ &nbsp; Empezar','start',i,true)}${button('Otra escena ↻','shuffle')}</div></article></div>`;
-}
 function planParams() {
   const params = hashParams();
   return {
@@ -777,11 +773,50 @@ function planHash(overrides = {}) {
   const text = query.toString();
   return '#home' + (text ? '?' + text : '');
 }
+// Solo se ofrecen las actividades que el estudio ya sabe iniciar. Si el
+// planificador devuelve un tipo futuro, se oculta hasta que tenga flujo real.
+const implementedKinds = new Set(['resume', 'review', 'pattern', 'scene', 'free']);
+function isImplementedAction(action) {
+  return !!(action && typeof action === 'object' && implementedKinds.has(action.kind));
+}
+function plannerReady() {
+  const doc = db.planner;
+  return !!(doc && typeof doc === 'object' && doc.ok !== false);
+}
+function invalidatePlanner() {
+  nextLoadedKey = null;
+  nextFailedKey = null;
+  proposalIndex = 0;
+}
 function plannerActionById(id) {
   const doc = db.planner;
   if (!doc) return null;
   const pool = [doc.action, ...(doc.alternatives || []), ...(doc.candidates || []), ...(doc.filtered || [])];
   return pool.find(action => action && action.id === id) || null;
+}
+function plannerPool() {
+  const doc = db.planner;
+  if (!doc || typeof doc !== 'object') return [];
+  const raw = [doc.action, ...(Array.isArray(doc.alternatives) ? doc.alternatives : [])];
+  const seen = new Set();
+  const pool = [];
+  for (const action of raw) {
+    if (!isImplementedAction(action)) continue;
+    // La sesión sin terminar se muestra aparte con Reanudar/Descartar como
+    // prioridad visual; no se duplica como una propuesta más.
+    if (action.kind === 'resume' && db.current) continue;
+    const id = String(action.id ?? '');
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    pool.push(action);
+  }
+  return pool;
+}
+function activeProposal() {
+  const pool = plannerPool();
+  if (!pool.length) return null;
+  if (!Number.isInteger(proposalIndex) || proposalIndex < 0 || proposalIndex >= pool.length) proposalIndex = 0;
+  return pool[proposalIndex];
 }
 function plannerRefsHtml(refs) {
   if (!Array.isArray(refs) || !refs.length) return '<p class="sub">Sin evidencias confirmadas todavía.</p>';
@@ -805,8 +840,9 @@ function plannerRefsHtml(refs) {
 }
 function plannerCard() {
   const doc = db.planner;
-  if (!doc || !doc.action) return '';
-  const action = doc.action;
+  const pool = plannerPool();
+  const action = activeProposal();
+  if (!doc || !action) return '';
   const params = planParams();
   const times = Array.isArray(doc.time_options) && doc.time_options.length ? doc.time_options : [5, 10, 15, 20, 30];
   const timeLinks = ['<a class="button' + (params.minutes === '' ? ' primary' : '') + '" href="' + esc(planHash({minutes: ''})) + '">Sin límite</a>']
@@ -816,12 +852,17 @@ function plannerCard() {
   const audioLink = audioOff
     ? '<a class="button" href="' + esc(planHash({audio: ''})) + '">Con audio</a>'
     : '<a class="button" href="' + esc(planHash({audio: '0'})) + '">Práctica sin audio</a>';
-  const alternatives = Array.isArray(doc.alternatives) ? doc.alternatives : [];
+  const alternatives = pool.filter(item => item.id !== action.id);
+  const refs = Array.isArray(action.evidence_refs) ? action.evidence_refs
+    : (Array.isArray(doc.evidence_refs) ? doc.evidence_refs : []);
   const actionButton = action.kind === 'free'
     ? '<a class="button primary" href="#practice">Elegir libremente</a>'
-    : button(action.kind === 'resume' ? 'Continuar' : action.kind === 'review' ? 'Recuperar de memoria'
-      : action.kind === 'pattern' ? 'Practicar patrón' : 'Empezar escena', 'next-start', action.id, true);
-  return '<section class="card planner-card" id="next-practice" data-kind="' + esc(action.kind) + '" data-mode="' + esc(action.mode || '') + '">' +
+    : button(action.kind === 'resume' ? 'Reanudar' : action.kind === 'review' ? 'Empezar repaso'
+      : action.kind === 'pattern' ? 'Practicar patrón' : 'Empezar', 'next-start', action.id, true);
+  const freeLink = '<a class="button" href="#practice">Práctica libre</a>';
+  const otherButton = button('Otra propuesta', 'next-other');
+  return '<section class="card planner-card' + (action.kind === 'resume' ? ' planner-resume' : '') +
+    '" id="next-practice" data-kind="' + esc(action.kind) + '" data-mode="' + esc(action.mode || '') + '">' +
     '<div class="planner-head">' + tag('Tu siguiente práctica') +
     '<span class="badge">' + esc(action.priority_label || action.kind) + ' · ' + esc(String(action.estimated_minutes ?? 0)) + ' min</span></div>' +
     '<h2>' + esc(action.title || '') + '</h2>' +
@@ -829,20 +870,69 @@ function plannerCard() {
     '<p class="planner-reason"><b>Motivo:</b> ' + esc(action.reason || '') + '</p>' +
     (audioOff ? '<p class="planner-written observation-warning">Sin audio: la práctica está disponible por escrito.</p>' : '') +
     (doc.free_choice ? '<p class="sub planner-free">No hay una propuesta que encaje en el tiempo elegido; puedes elegir libremente.</p>' : '') +
-    '<div class="actions planner-main">' + actionButton + '</div>' +
+    '<div class="actions planner-main">' + actionButton + otherButton + freeLink + '</div>' +
     '<div class="planner-time"><b>Tiempo disponible</b><div class="actions planner-times" role="group" aria-label="Tiempo disponible">' +
     timeLinks.join('') + audioLink + '</div></div>' +
-    '<div class="planner-evidence"><h3>Referencias de evidencia</h3>' + plannerRefsHtml(action.evidence_refs || doc.evidence_refs || []) + '</div>' +
+    (refs.length ? '<div class="planner-evidence"><h3>Referencias de evidencia</h3>' + plannerRefsHtml(refs) + '</div>' : '') +
     (alternatives.length ? '<div class="planner-alternatives"><h3>Alternativas</h3><ul>' +
       alternatives.slice(0, 4).map(alt => '<li><div><b>' + esc(alt.title || '') + '</b> <small>' +
         esc(String(alt.estimated_minutes ?? 0)) + ' min · ' + esc(alt.reason || '') + '</small></div>' +
         button('Probar', 'next-start', alt.id) + '</li>').join('') + '</ul></div>' : '') +
     '</section>';
 }
+function plannerFallback() {
+  const raw = db.planner;
+  const failed = nextFailedKey !== null || !!(raw && typeof raw === 'object' && raw.ok === false);
+  if (!failed && raw && typeof raw === 'object') {
+    // El planificador respondió pero solo queda la sesión abierta (que se pinta
+    // arriba) o una actividad aún no implementada: se mantiene la práctica libre.
+    return '<section class="card planner-card" id="next-practice">' +
+      '<div class="planner-head">' + tag('Tu siguiente práctica') + '</div>' +
+      '<p class="sub">No hay otra actividad propuesta ahora; puedes practicar libremente.</p>' +
+      '<div class="actions planner-main"><a class="button primary" href="#practice">Práctica libre</a></div></section>';
+  }
+  if (!failed) {
+    return '<section class="card planner-card" id="next-practice" aria-busy="true">' +
+      '<div class="planner-head">' + tag('Tu siguiente práctica') + '</div>' +
+      '<p class="sub">Cargando tu siguiente práctica…</p>' +
+      '<div class="actions planner-main"><a class="button" href="#practice">Práctica libre</a></div></section>';
+  }
+  const scenes = Array.isArray(catalog) ? catalog : [];
+  return '<section class="card planner-failed" id="planner-fallback">' +
+    '<div class="planner-head">' + tag('Tu siguiente práctica') +
+    '<span class="badge">Propuesta no disponible</span></div>' +
+    '<h2>No se pudo cargar la propuesta</h2>' +
+    '<p class="sub">El planificador no respondió. El catálogo sigue disponible: elige una escena o practica libremente.</p>' +
+    '<div class="actions planner-main"><a class="button primary" href="#practice">Práctica libre</a>' +
+    button('Reintentar propuesta', 'next-reload') + '</div>' +
+    (scenes.length ? '<div class="grid planner-catalog">' + scenes.slice(0, 3).map((scene, index) =>
+      '<article class="card">' + tag(scene.kind || 'Práctica') +
+      '<h3>' + esc(scene.title || '') + '</h3><p>' + esc(scene.goal || '') + '</p>' +
+      '<div class="actions">' + button('Empezar', 'start', index) + '</div></article>').join('') + '</div>' : '') +
+    '</section>';
+}
+function plannerWarning() {
+  if (nextFailedKey === null || !activeProposal()) return '';
+  return '<p class="sub planner-warning" role="status">No se pudo actualizar la propuesta. ' +
+    'El catálogo sigue disponible en <a href="#practice">Practicar</a>.</p>';
+}
+function openSessionCard() {
+  const s = db.current;
+  if (!s) return '';
+  const title = s.title || 'Actividad sin terminar';
+  const goal = s.goal || 'Tienes una práctica abierta. Reanúdala para continuar o descártala para empezar otra.';
+  const draft = s.draft ? '<p class="sub">Borrador guardado sin enviar.</p>' : '';
+  return '<section class="card open-activity" id="open-activity" aria-label="Actividad sin terminar">' +
+    '<div class="planner-head">' + tag('Actividad sin terminar') +
+    '<span class="badge">En curso</span></div>' +
+    '<h2>' + esc(title) + '</h2><p>' + esc(goal) + '</p>' + draft +
+    '<div class="actions planner-main">' + button('Reanudar', 'resume', '', true) +
+    button('Descartar', 'discard') + '</div></section>';
+}
 async function ensureNext() {
   if (route() !== 'home') return;
   const key = planKey();
-  if (nextLoadedKey === key && db.planner) return;
+  if (nextLoadedKey === key && plannerReady()) return;
   if (nextLoading === key) return;
   if (nextFailedKey === key) return;
   nextLoading = key;
@@ -851,33 +941,48 @@ async function ensureNext() {
     const payload = await fetchJson('/api/studio/next' + (query ? '?' + query : ''));
     if (planKey() !== key) return;
     const doc = payload.planner || payload.next || payload;
-    if (doc && typeof doc === 'object') db.planner = doc;
+    if (doc && typeof doc === 'object') {
+      db.planner = doc;
+      proposalIndex = 0;
+    }
     nextLoadedKey = key;
     nextFailedKey = null;
   } catch (error) {
     nextFailedKey = key;
-    if (!db.planner) notice(error.message || 'No se pudo cargar la siguiente práctica.');
+    if (!db.planner || !activeProposal()) notice(error.message || 'No se pudo cargar la siguiente práctica; el catálogo sigue disponible.');
   } finally {
     if (nextLoading === key) nextLoading = null;
-    if (route() === 'home' && planKey() === key && nextFailedKey !== key) render();
+    // También se repinta al fallar: el catálogo y la práctica libre siguen a mano.
+    if (route() === 'home' && planKey() === key) render();
   }
 }
+function scheduleDueRefresh() {
+  clearTimeout(dueRefreshTimer);
+  dueRefreshTimer = null;
+  if (route() !== 'home') return;
+  const now = Date.now();
+  const dueTimes = (db.cards || []).map(card => Number(card.due))
+    .filter(due => Number.isFinite(due) && due > now).sort((a, b) => a - b);
+  if (!dueTimes.length) return;
+  const nextDue = dueTimes[0];
+  const delay = Math.max(1000, Math.min(nextDue - now + 100, 60000));
+  dueRefreshTimer = setTimeout(() => {
+    dueRefreshTimer = null;
+    if (route() !== 'home') return;
+    const plannedNow = Number(db.planner?.now);
+    if (nextDue <= Date.now() && (!Number.isFinite(plannedNow) || nextDue > plannedNow)) {
+      invalidatePlanner();
+      render();
+    } else scheduleDueRefresh();
+  }, delay);
+}
 function home() {
-  const recommended = db.history.length && db.history.length % 5 === 0
-    ? catalog.findIndex(scene=>scene.kind==='Evaluación') + Math.floor(db.history.length/5-1)%3
-    : db.history.length * 5;
-  const i = catalog.length ? (recommended + offset) % catalog.length : 0;
-  const next = due()[0];
+  const focus = db.history.length ? db.history[0].focus : '';
   return `<div class="row"><h1>¿Hablamos en inglés?</h1>${button('Hablar con Sam','tutor')}</div>
-    <p class="sub">${db.history.length ? 'Tu próximo objetivo · ' + esc(db.history[0].focus) : 'Sam, tu profesor · Empieza con una conversación corta o cuéntame qué quieres practicar.'}</p>
-    ${plannerCard()}
-    ${db.current ? '<div class="card row">Tienes una conversación en curso.'+button('Continuar','resume')+'</div>' : ''}
-    ${next ? '<div class="row card">Tienes '+due().length+' expresiones para repasar.'+button('Recuperar de memoria','recall',db.cards.indexOf(next),true)+'</div>' : ''}
-    ${db.history.length ? button('Practicar el último objetivo →','transfer',db.history[0].time) : ''}
-    ${catalog.length ? banner(catalog[i],i) : ''}
-    <h2>Entrena a tu ritmo</h2><div class="grid">
-    ${[['Entrevista','Defiende tu experiencia en una entrevista.'],['Reformular','Di lo mismo con otras palabras.'],['Rápidas','Improvisa una respuesta breve.']].map(([k,p]) =>
-    `<article class="card">${tag(k)}<p>${p}</p><div class="actions">${button('Ver escenas →','filter',k)}</div></article>`).join('')}</div>`;
+    <p class="sub">${db.history.length ? 'Tu próximo objetivo · ' + esc(focus) : 'Sam, tu profesor · Empieza con una conversación corta o elige una actividad propuesta.'}</p>
+    ${openSessionCard()}
+    ${activeProposal() ? plannerCard() : plannerFallback()}
+    ${plannerWarning()}`;
 }
 function practice() {
   const types = [...new Set(catalog.map(s=>s.kind))];
@@ -1658,7 +1763,8 @@ function render() {
     if (target) requestAnimationFrame(()=>target.scrollIntoView({block:'center'}));
     void ensureProgress();
   }
-  if (route()==='home') void ensureNext();
+  if (route()==='home') { void ensureNext(); scheduleDueRefresh(); }
+  else { clearTimeout(dueRefreshTimer); dueRefreshTimer = null; }
   if ($('filter')) $('filter').onchange = e=>{filter=e.target.value;render();};
   if ($('draft')) {
     $('draft').oninput = e=>{
@@ -1700,7 +1806,10 @@ async function begin(scene) {
     createdAt:now, updatedAt:now};
   s.id = s.session;
   try {
-    await sendState({current:toSessionState(s, 'open')}, {onSuccess:() => {db.current = s;}});
+    await sendState({current:toSessionState(s, 'open')}, {onSuccess:() => {
+      db.current = s;
+      invalidatePlanner();
+    }});
   } catch (error) {
     if (old) {
       try { await sendState({current:toSessionState(old, 'open')}, {onSuccess:() => {db.current = old;}}); }
@@ -1741,6 +1850,7 @@ async function addCard(phrase,cue,alternatives='') {
   if (existing >= 0) db.cards[existing] = {...db.cards[existing], ...stored};
   else db.cards.push(stored);
   notice(result.duplicate ? 'Ya estaba en Mi inglés.' : 'Expresión guardada en Mi inglés.');
+  invalidatePlanner();
   go('library');
 }
 function updateObservationInLocal(result) {
@@ -1767,6 +1877,7 @@ async function observe(id, action, extra={}) {
     method:'POST', headers:{'Content-Type':'application/json'},
     body:JSON.stringify({id, action, ...extra})
   });
+  invalidatePlanner();
   if (!updateObservationInLocal(result)) await syncReviewState();
   else {
     try { await syncReviewState(); } catch { /* conserva la copia local */ }
@@ -1891,6 +2002,7 @@ function applyReviewSlice(payload) {
   else if (payload.evolution && typeof payload.evolution === 'object') db.progress = payload.evolution;
   if (payload.planner && typeof payload.planner === 'object') {
     db.planner = payload.planner;
+    proposalIndex = 0;
     nextLoadedKey = planKey() === '' ? '' : null;
     nextFailedKey = null;
   }
@@ -1911,8 +2023,16 @@ async function syncReviewState() {
   applyReviewSlice(fresh);
   return fresh;
 }
+function editingForm() {
+  const panel = $('panel');
+  if (!panel) return false;
+  const active = document.activeElement;
+  if (active && panel.contains(active) &&
+      active.matches('input, textarea, select, [contenteditable="true"]')) return true;
+  return !!panel.querySelector('[data-dirty="1"]');
+}
 function refreshReviewView() {
-  if (route() === 'progress') render();
+  if (route() === 'progress' && !editingForm()) render();
   else updateBadge();
 }
 async function completePending(job, result) {
@@ -1933,7 +2053,10 @@ async function completePending(job, result) {
   }
   db.unread = route() !== 'progress';
   updateBadge();
-  if (!db.unread) render();
+  // Una notificación no reconstruye un formulario en uso: si el alumno está
+  // escribiendo (borrador de chat, corrección, evidencia…), el DOM se conserva.
+  const view = route();
+  if (!editingForm() && (view === 'progress' || view === 'home')) render();
 }
 async function failPending(job, message, code='review_failed') {
   // Si el servidor ya guardó el fallo (o la interrupción), manda su estado.
@@ -1974,7 +2097,7 @@ async function reconcileSubmitted(job, error) {
     if ((fresh.state.history || []).some(review => review.id === reviewId)) {
       db.unread = route() !== 'progress';
       updateBadge();
-      if (route() === 'progress') render();
+      if (route() === 'progress' && !editingForm()) render();
       return;
     }
     const pending = (fresh.state.pending || []).find(review => review.id === reviewId);
@@ -2024,6 +2147,7 @@ function applyEvidenceResult(result) {
   if (result.progress && typeof result.progress === 'object') db.progress = result.progress;
   progressLoadedKey = null;
   progressFailedKey = null;
+  invalidatePlanner();
   const card = db.cards.find(c => c.id === (result.card_id || result.evidence?.card_id));
   if (!card) return;
   if (result.summary) card.summary = result.summary;
@@ -2071,6 +2195,7 @@ function finish(s, remembered=false) {
     job.jobVersion = versions.jobs?.[job.id];
     db.pending.unshift(job);
     db.current = null;
+    invalidatePlanner();
     go('progress');
     void submitReview(job);
   }});
@@ -2127,6 +2252,7 @@ async function act(action,id) {
     case 'next-start': {
       const plan = plannerActionById(id);
       if (!plan) throw Error('Esa actividad ya no está disponible. Actualiza la propuesta.');
+      if (!isImplementedAction(plan)) throw Error('Esa actividad aún no está disponible.');
       if (plan.kind === 'resume') return go('chat');
       if (plan.kind === 'review') {
         const index = db.cards.findIndex(card => card.id === plan.card_id ||
@@ -2149,8 +2275,16 @@ async function act(action,id) {
       if (plan.kind === 'free') return go('practice');
       return;
     }
+    case 'next-other': {
+      const pool = plannerPool();
+      if (pool.length > 1) proposalIndex = (proposalIndex + 1) % pool.length;
+      else notice('No hay más propuestas disponibles ahora.');
+      return render();
+    }
+    case 'next-reload':
+      invalidatePlanner();
+      return render();
     case 'start': return begin(catalog[id]);
-    case 'shuffle': offset++;return render();
     case 'resume': return go('chat');
     case 'filter': filter=id;return go('practice');
     case 'custom': return custom($('topic').value);
@@ -2177,6 +2311,7 @@ async function act(action,id) {
       if (s.lines.length>1 && !confirm('¿Descartar sin guardar una revisión?')) return;
       cancelDraftSave();
       await deleteEntity('session', s.id, s.version, {onSuccess:() => {db.current = null;}});
+      invalidatePlanner();
       return go('home');
     case 'help': {
       const answer=await request('help',{session:s.session,lines:s.lines,question:$('question').value.trim() || 'Give me a useful phrase.'});
@@ -2274,6 +2409,7 @@ async function act(action,id) {
         await sendState({cards:[toCardState(updated)]}, {onSuccess:() => {
           c.phrase=updated.phrase; c.cue=updated.cue; c.alternatives=alternatives;
           c.updatedAt=updated.updatedAt; c.version=versions.cards?.[c.id];
+          invalidatePlanner();
         }});
       }
       break;
@@ -2283,6 +2419,7 @@ async function act(action,id) {
         await deleteEntity('card', c.id, c.version, {onSuccess:() => {
           const position=db.cards.indexOf(c);
           if (position>=0) db.cards.splice(position,1);
+          invalidatePlanner();
         }});
       }
       break;
@@ -2370,7 +2507,7 @@ window.onhashchange=()=>{
   if (route()!=='chat') silence();
   if (!busy) notice();
   if (route()==='progress') { progressLoadedKey = null; progressFailedKey = null; }
-  if (route()==='home') { nextLoadedKey = null; nextFailedKey = null; }
+  if (route()==='home') invalidatePlanner();
   render();
   window.scrollTo(0,0);
 };
@@ -2382,6 +2519,17 @@ window.onpagehide=()=>{
   watched.clear();
 };
 window.onpageshow=e=>{if (e.persisted) location.reload();};
+function refreshHomeWhenVisible() {
+  if (document.visibilityState && document.visibilityState !== 'visible') return;
+  if (route() !== 'home' || editingForm()) return;
+  invalidatePlanner();
+  render();
+}
+document.addEventListener('visibilitychange', refreshHomeWhenVisible);
+window.addEventListener('focus', refreshHomeWhenVisible);
+$('view').addEventListener('input', e => {
+  if (e.target && e.target.matches && e.target.matches('input, textarea, select')) e.target.dataset.dirty = '1';
+});
 
 async function initApp() {
   booted=false;
