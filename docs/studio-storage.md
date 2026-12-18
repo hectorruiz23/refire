@@ -850,3 +850,20 @@ los `controls` del plan; una charla normal no crea plan ni abre nada.
   resumen «Al volver con Sam» con Siguiente bloque. En Hoy aparece «Volver a Sam» si
   la conversación quedó en pausa; Progreso/Practicar conservan el diálogo. Las pruebas
   están en `tests/test_rf33.py`.
+
+## Unir práctica, drills y shadowing clásicos (RF-39)
+
+`lib/classic.py` conecta el estudio con el mazo clásico (`srs.json`) y el banco
+de shadowing sin escribir el registro ni tocar `lib/srs.py`. Las recomendaciones
+de Hoy incluyen `classic.drills` y `classic.shadow` con `id`, URL profunda
+(`index.html#drills?id=…`, `index.html#shadow?phrase=…`), `from=studio`,
+`return` saneado y una alternativa (`#practice`) cuando falta audio o material.
+`GET /api/studio/classic?kind=drill|shadow&id=…` resuelve por id y devuelve
+`found: false`, `fallback: true` y el catálogo si el elemento ya no existe.
+El documento del planificador añade `previous_result` (resumen legible de la
+última sesión/evidencia) y lo cita en el motivo de la siguiente práctica.
+La interfaz conserva el borrador antes de salir al clásico, restaura el foco al
+volver y el clásico interpreta los parámetros de id para seleccionar el control
+o mostrar su catálogo con un aviso accesible. El escenario reproducible está
+en `scripts/rf39_scenario.py` y la guía de juicio manual en
+`docs/rf39-integracion.md`.

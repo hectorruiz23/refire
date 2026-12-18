@@ -569,6 +569,9 @@ const sessionUI = {
 const drills = {
   items: [],
   supported: false,
+  loading: false,
+  error: null,
+  deepStatus: '',
   filter: 'all',
   mode: 'written',
   queue: [],
@@ -584,6 +587,8 @@ const mic = { stream: null, recorder: null, chunks: [], timer: null, started: 0 
 
 const shadowUI = {
   phrases: [],
+  loading: false,
+  error: null,
   phrase: null,
   phase: 'idle',           /* idle | recording | analyzing | done | error */
   takeId: null,
@@ -621,6 +626,29 @@ const shadowIngest = {
 /* ------------------------------- pestañas --------------------------------- */
 
 const TAB_NAMES = ['sesion', 'hablar', 'registro', 'drills', 'shadow'];
+let classicParams = new URLSearchParams();
+let classicDeepLinkPending = false;
+
+function parseHash(raw) {
+  const text = String(raw || location.hash || '').replace(/^#/, '');
+  const [tabPart, queryPart = ''] = text.split('?');
+  const tab = TAB_NAMES.indexOf(tabPart) !== -1 ? tabPart : '';
+  return { tab, params: new URLSearchParams(queryPart) };
+}
+
+function safeStudioReturn(value) {
+  const text = String(value || '').trim();
+  return /^#(?:home|practice|library|progress|settings|chat|recall)(?:\?[^\s#]*)?$/.test(text)
+    ? text : '#home';
+}
+
+function updateBackStudio(params) {
+  const link = document.getElementById('back-studio');
+  if (!link) return;
+  const back = safeStudioReturn(params && params.get('return'));
+  const sep = back.indexOf('?') === -1 ? '?' : '&';
+  link.href = 'studio.html' + back + sep + 'from=classic';
+}
 
 function setTab(name, opts) {
   const silent = opts && opts.silent;
@@ -679,7 +707,16 @@ function initTabs() {
   });
 
   window.addEventListener('hashchange', () => {
-    setTab((location.hash || '#sesion').slice(1), { silent: true });
+    const parsed = parseHash(location.hash);
+    setTab(parsed.tab || 'sesion', { silent: true });
+    updateBackStudio(parsed.params);
+    const hasDeep = parsed.tab === 'drills' ? !!(parsed.params.get('id') || parsed.params.get('drill') || parsed.params.get('pattern'))
+      : parsed.tab === 'shadow' ? !!(parsed.params.get('phrase') || parsed.params.get('pid') || parsed.params.get('id')) : false;
+    if (hasDeep) {
+      classicParams = parsed.params;
+      classicDeepLinkPending = true;
+      applyClassicDeepLink();
+    }
   });
 }
 
@@ -700,6 +737,9 @@ function applyState(data) {
 }
 
 async function loadDrills() {
+  drills.loading = true;
+  drills.error = null;
+  renderDrillCard();
   let items = Array.isArray(state.drills.items) ? state.drills.items : null;
 
   if (!items) {
@@ -710,10 +750,20 @@ async function loadDrills() {
       if (Array.isArray(data)) items = data;
       else if (data && Array.isArray(data.items)) items = data.items;
     } catch (e) {
-      items = null;
+      drills.loading = false;
+      drills.error = e.detail || e.message || 'No se pudieron cargar los drills.';
+      drills.supported = false;
+      drills.items = [];
+      buildDrillFilter();
+      buildQueue(false);
+      renderDrillCounter();
+      renderDrillCard();
+      renderDrillFoot();
+      return;
     }
   }
 
+  drills.loading = false;
   drills.supported = Array.isArray(items);
   drills.items = drills.supported ? items : [];
   buildDrillFilter();
@@ -721,6 +771,74 @@ async function loadDrills() {
   renderDrillCounter();
   renderDrillCard();
   renderDrillFoot();
+}
+
+function retryDrills() {
+  loadDrills().then(() => {
+    applyDrillDeepLink();
+    focusDrillInput();
+  });
+}
+
+function applyDrillDeepLink() {
+  if (!classicDeepLinkPending) return false;
+  if (parseHash(location.hash).tab !== 'drills') return false;
+  const params = classicParams;
+  const id = params.get('id') || params.get('drill') || params.get('drill_id') || '';
+  const pattern = params.get('pattern') || params.get('patron') || '';
+  if (!id && !pattern) return false;
+  classicDeepLinkPending = false;
+  const status = document.getElementById('drill-deeplink-status');
+  let message = '';
+  if (id) {
+    const target = drills.items.find((item) => String(item.id) === String(id));
+    if (target) {
+      drills.filter = 'all';
+      const select = document.getElementById('drill-filter');
+      if (select) select.value = 'all';
+      const rest = drills.items.filter((item) => !item.retired && item.id !== target.id &&
+        (!item.due || item.due <= todayISO()));
+      drills.queue = [target].concat(rest);
+      drills.index = 0;
+      drills.current = target;
+      drills.answered = false;
+      drills.lastCorrect = null;
+      drills.given = '';
+      drills.voice = { status: 'idle', result: null, error: null };
+      stopMic();
+      message = 'Drill abierto por id.';
+      if (status) { status.textContent = message; status.hidden = false; }
+      renderDrillCard();
+      renderDrillCounter();
+      renderDrillFoot();
+      setTimeout(() => { focusDrillInput(); }, 0);
+      return true;
+    }
+    message = 'El drill indicado ya no está disponible; se muestra el catálogo de drills.';
+    drills.filter = 'all';
+    const select = document.getElementById('drill-filter');
+    if (select) select.value = 'all';
+  }
+  if (pattern) {
+    const select = document.getElementById('drill-filter');
+    const options = select ? Array.from(select.options).map((option) => option.value) : [];
+    if (options.indexOf(pattern) !== -1) {
+      drills.filter = pattern;
+      if (select) select.value = pattern;
+    } else {
+      drills.filter = 'all';
+      if (select) select.value = 'all';
+      if (!message) message = 'El patrón indicado no está disponible; se muestra el catálogo de drills.';
+    }
+  }
+  buildQueue(false);
+  renderDrillCard();
+  renderDrillCounter();
+  renderDrillFoot();
+  if (message && status) { status.textContent = message; status.hidden = false; }
+  const focusTarget = document.getElementById('drill-filter') || document.getElementById('drill-card');
+  if (focusTarget && focusTarget.focus) focusTarget.focus({ preventScroll: true });
+  return true;
 }
 
 function showGlobalError(err) {
@@ -1733,15 +1851,40 @@ function renderDrillCard() {
   const card = document.getElementById('drill-card');
   if (!card) return;
   card.textContent = '';
+  card.setAttribute('aria-busy', drills.loading ? 'true' : 'false');
+
+  if (drills.loading) {
+    card.append(el('p', { class: 'empty', role: 'status' }, 'Cargando drills…'));
+    return;
+  }
+
+  if (drills.error) {
+    card.append(el('p', { class: 'empty', role: 'alert' }, 'No se pudieron cargar los drills: ' + drills.error));
+    const retry = el('button', { type: 'button', class: 'btn small', id: 'btn-drills-retry' }, 'Reintentar carga');
+    retry.addEventListener('click', retryDrills);
+    const back = el('a', { class: 'btn small ghost', href: 'studio.html#home' }, 'Volver al estudio');
+    const alt = el('a', { class: 'btn small ghost', href: 'studio.html#practice' }, 'Practicar una escena');
+    const actions = el('div', { class: 'actions' });
+    actions.append(retry, back, alt);
+    card.append(actions);
+    return;
+  }
 
   if (!drills.supported) {
     card.append(el('p', { class: 'empty' },
       'El backend no ha devuelto los items de los drills. Cuando exponga /api/drills o drills.items en /api/state, aparecerán aquí.'));
+    const actions = el('div', { class: 'actions' });
+    actions.append(el('a', { class: 'btn small', href: 'studio.html#practice' }, 'Practicar una escena'));
+    card.append(actions);
     return;
   }
 
   if (!drills.items.length) {
     card.append(el('p', { class: 'empty' }, 'No hay drills en el mazo. Procesa un informe para generarlos.'));
+    const actions = el('div', { class: 'actions' });
+    actions.append(el('a', { class: 'btn small', href: 'studio.html#practice' }, 'Practicar una escena'));
+    actions.append(el('a', { class: 'btn small ghost', href: '#shadow' }, 'Abrir shadowing'));
+    card.append(actions);
     return;
   }
 
@@ -2381,8 +2524,9 @@ function renderShadow() {
     source.textContent = shadowSourceLine(phrase);
     source.hidden = !source.textContent;
   }
-  listen.disabled = !phrase || !phrase.has_ref || busy;
-  record.disabled = !phrase || shadowUI.phase === 'analyzing';
+  listen.disabled = shadowUI.loading || !!shadowUI.error || !phrase || !phrase.has_ref || busy;
+  record.disabled = shadowUI.loading || !!shadowUI.error || !phrase || shadowUI.phase === 'analyzing';
+  if (select) select.disabled = shadowUI.loading || !!shadowUI.error || busy;
   if (cancel) cancel.hidden = shadowUI.phase !== 'recording';
 
   let label = 'Grabar';
@@ -2398,12 +2542,15 @@ function renderShadow() {
   if (bar && meter.hidden) bar.style.width = '0%';
 
   let line = '';
-  if (shadowUI.phase === 'recording') line = 'grabando…';
+  if (shadowUI.loading) line = 'Cargando frases de shadowing…';
+  else if (shadowUI.error) line = 'No se pudieron cargar las frases de shadowing.';
+  else if (shadowUI.phase === 'recording') line = 'grabando…';
   else if (shadowUI.phase === 'analyzing') line = 'analizando…';
   else if (!phrase) line = 'sin frases en el banco';
   else if (!phrase.has_ref) line = 'esta frase no tiene referencia de audio';
   else if (shadowUI.phase === 'idle') line = 'pulsa Grabar y repite encima de la referencia';
   status.textContent = line;
+  renderShadowFallback(phrase);
 
   if (result) {
     result.hidden = shadowUI.phase !== 'done' || !shadowUI.result;
@@ -2687,11 +2834,17 @@ async function shadowListen() {
 async function loadShadowPhrases(prefer) {
   const select = document.getElementById('shadow-phrase');
   const previous = prefer || (shadowUI.phrase && shadowUI.phrase.id);
+  shadowUI.loading = true;
+  shadowUI.error = null;
+  renderShadow();
   try {
     const data = await request('GET', '/api/shadow/phrases');
     shadowUI.phrases = Array.isArray(data.phrases) ? data.phrases : [];
   } catch (err) {
     shadowUI.phrases = [];
+    shadowUI.error = err.detail || err.message || 'No se pudieron cargar las frases de shadowing.';
+  } finally {
+    shadowUI.loading = false;
   }
 
   if (select) {
@@ -2715,6 +2868,75 @@ async function loadShadowPhrases(prefer) {
   if (shadowUI.phrase && select) select.value = shadowUI.phrase.id;
   renderShadow();
   renderShadowIngest();
+}
+
+function renderShadowFallback(phrase) {
+  const box = document.getElementById('shadow-fallback');
+  const text = document.getElementById('shadow-fallback-text');
+  const reload = document.getElementById('btn-shadow-reload');
+  if (!box || !text) return;
+  let message = '';
+  if (shadowUI.error) message = 'No se pudieron cargar las frases de shadowing: ' + shadowUI.error;
+  else if (shadowUI.loading) message = 'Cargando frases de shadowing…';
+  else if (!shadowUI.phrases.length) message = 'No hay frases en el banco de shadowing. Puedes abrir drills o practicar por escrito en el estudio.';
+  else if (!phrase) message = 'No hay frases disponibles. Se muestra el catálogo para elegir otra.';
+  else if (!phrase.has_ref) message = 'Esta frase no tiene audio de referencia. Elige otra del catálogo o practica por escrito en el estudio.';
+  box.hidden = !message;
+  text.textContent = message;
+  if (reload) reload.hidden = !shadowUI.error;
+}
+
+function retryShadowPhrases() {
+  loadShadowPhrases().then(() => {
+    applyShadowDeepLink();
+  });
+}
+
+function applyShadowDeepLink() {
+  if (!classicDeepLinkPending) return false;
+  if (parseHash(location.hash).tab !== 'shadow') return false;
+  const params = classicParams;
+  const pid = params.get('phrase') || params.get('pid') || params.get('id') || '';
+  if (!pid) return false;
+  classicDeepLinkPending = false;
+  const select = document.getElementById('shadow-phrase');
+  const status = document.getElementById('shadow-status');
+  const fallback = document.getElementById('shadow-fallback');
+  if (!shadowUI.phrases.length) {
+    renderShadow();
+    if (status) status.textContent = 'La frase indicada no está disponible y el banco está vacío.';
+    const reload = document.getElementById('btn-shadow-reload');
+    if (fallback && fallback.focus) fallback.focus();
+    return true;
+  }
+  const found = shadowUI.phrases.find((phrase) => String(phrase.id) === String(pid));
+  if (found) {
+    shadowUI.phrase = found;
+    if (select) select.value = found.id;
+    renderShadow();
+    if (status) status.textContent = found.has_ref
+      ? 'Frase abierta por id. Pulsa Grabar y repite encima de la referencia.'
+      : 'La frase abierta no tiene audio de referencia; se ofrece una alternativa.';
+    const focusTarget = found.has_ref
+      ? document.getElementById('btn-shadow-record')
+      : (fallback && !fallback.hidden ? fallback : select);
+    if (focusTarget && focusTarget.focus) focusTarget.focus({ preventScroll: true });
+    return true;
+  }
+  shadowUI.phrase = shadowUI.phrases[0];
+  if (select) select.value = shadowUI.phrase.id;
+  renderShadow();
+  if (status) status.textContent = 'La frase indicada ya no está disponible; se muestra el catálogo de shadowing.';
+  const focusTarget = select || fallback;
+  if (focusTarget && focusTarget.focus) focusTarget.focus({ preventScroll: true });
+  return true;
+}
+
+function applyClassicDeepLink() {
+  if (!classicDeepLinkPending) return;
+  const parsed = parseHash(location.hash);
+  if (parsed.tab === 'drills') applyDrillDeepLink();
+  else if (parsed.tab === 'shadow') applyShadowDeepLink();
 }
 
 function initShadow() {
@@ -2760,6 +2982,8 @@ function initShadow() {
     shadowCancel();
   });
   document.getElementById('btn-shadow-retry').addEventListener('click', shadowRetry);
+  const reloadPhrases = document.getElementById('btn-shadow-reload');
+  if (reloadPhrases) reloadPhrases.addEventListener('click', retryShadowPhrases);
 }
 
 /* ------------------------------- arranque --------------------------------- */
@@ -2838,9 +3062,15 @@ async function boot() {
   initSpeech();
   initShadow();
 
-  const fromHash = (location.hash || '').replace('#', '');
-  setTab(TAB_NAMES.indexOf(fromHash) === -1 ? 'sesion' : fromHash, { silent: true });
-  if (fromHash === 'drills') focusDrillInput();
+  const parsed = parseHash(location.hash);
+  setTab(parsed.tab || 'sesion', { silent: true });
+  updateBackStudio(parsed.params);
+  classicParams = parsed.params;
+  classicDeepLinkPending = !!(parsed.tab === 'drills'
+    ? (parsed.params.get('id') || parsed.params.get('drill') || parsed.params.get('pattern'))
+    : parsed.tab === 'shadow'
+      ? (parsed.params.get('phrase') || parsed.params.get('pid') || parsed.params.get('id')) : false);
+  if (parsed.tab === 'drills') focusDrillInput();
 
   try {
     await loadState();
@@ -2851,7 +3081,9 @@ async function boot() {
 
   try {
     await loadDrills();
+    applyDrillDeepLink();
   } catch (err) {
+    drills.error = err.detail || err.message || 'No se pudieron cargar los drills.';
     drills.supported = false;
     renderDrillCard();
     renderDrillFoot();
@@ -2859,7 +3091,9 @@ async function boot() {
 
   try {
     await loadShadowPhrases();
+    applyShadowDeepLink();
   } catch (err) {
+    shadowUI.error = err.detail || err.message || 'No se pudieron cargar las frases de shadowing.';
     renderShadow();
   }
 }

@@ -341,3 +341,13 @@ meter::-webkit-meter-optimum-value{background:var(--accent)}
 .badge-simulated{background:#fdf0d5;color:#8a5a00}
 .voice-latency{margin:8px 0 0;color:var(--muted);font-size:13px}
 .voice-panel code{background:var(--lilac);border-radius:6px;padding:1px 6px;font-size:13px}
+
+/* RF-39: recomendaciones clásicas de drills y shadowing */
+.classic-card{border-color:#dcd8ea;background:#fff;margin:18px 0}
+.classic-card:focus{outline:3px solid #9985eb;outline-offset:3px}
+.classic-block{border-top:1px dashed var(--edge);margin-top:14px;padding-top:12px}
+.classic-block:first-of-type{border-top:none;margin-top:8px;padding-top:0}
+.classic-block h3{margin:0 0 6px;font-size:18px}
+.classic-prompt{background:var(--paper);border-left:3px solid var(--accent);padding:8px 12px;border-radius:8px}
+.classic-card .actions{margin-top:10px}
+@media(max-width:720px){.classic-card .actions .button,.classic-card .actions button{flex:1 1 auto;text-align:center}}

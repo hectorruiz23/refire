@@ -11,7 +11,7 @@ import json
 import time
 from collections import OrderedDict
 
-from . import evidence, memory, observations, oral_reference, planner, practice, progress, recall, recurrence, store, transfer, tutor_plan
+from . import classic, evidence, memory, observations, oral_reference, planner, practice, progress, recall, recurrence, store, transfer, tutor_plan
 
 MAX_TEXT = 4000
 MAX_LONG_TEXT = 10000
@@ -1212,6 +1212,29 @@ def _decorate_saved_evidence(store_obj, record) -> dict:
     return _decorate_evidence(record, sessions)
 
 
+def _classic_context(store_obj, audio_available):
+    """Carga los catálogos clásicos para las recomendaciones de Hoy (RF-39)."""
+    drill_doc = classic.drills_catalog()
+    shadow_doc = classic.shadow_catalog()
+    target = ""
+    cards = store_obj.list_cards()
+    evidence_rows = store_obj.list_evidence()
+    if evidence_rows:
+        latest = max(evidence_rows, key=lambda row: (int(row.get("occurred_at") or 0),
+                                                     str(row.get("id") or "")))
+        target = str(latest.get("phrase") or "")
+    if not target and cards:
+        ordered = sorted(cards, key=lambda row: (row.get("due") if isinstance(row.get("due"), (int, float)) else float("inf"),
+                                                 str(row.get("id") or "")))
+        target = str(ordered[0].get("phrase") or "")
+    return {
+        "drills": drill_doc,
+        "shadow_phrases": shadow_doc,
+        "target": target,
+        "audio_available": bool(audio_available),
+    }
+
+
 def state_payload(store_obj) -> dict:
     state = store_obj.load_state()
     for key in ("history", "pending"):
@@ -1258,12 +1281,16 @@ def state_payload(store_obj) -> dict:
         if isinstance(preferences.get("audio"), bool) else True
     )
     try:
+        classic_ctx = _classic_context(store_obj, audio_default)
         next_practice = planner.build(
             history=store_obj.list_reviews(status="done"),
             sessions=store_obj.list_sessions(),
             evidence=store_obj.list_evidence(),
             cards=store_obj.list_cards(),
             audio_available=audio_default,
+            drills=classic_ctx["drills"],
+            shadow_phrases=classic_ctx["shadow_phrases"],
+            return_hash="#home",
         )
     except Exception as exc:  # noqa: BLE001
         # El catálogo y el estado siguen disponibles aunque el planificador falle.
@@ -1986,6 +2013,7 @@ def next_payload(store_obj, *, minutes=None, audio=None, now=None) -> dict:
         current = next(
             (row for row in sessions if row.get("status") == "open"), None
         )
+        classic_ctx = _classic_context(store_obj, audio_flag)
         return planner.build(
             now=now,
             history=store_obj.list_reviews(status="done"),
@@ -1995,6 +2023,9 @@ def next_payload(store_obj, *, minutes=None, audio=None, now=None) -> dict:
             cards=store_obj.list_cards(),
             audio_available=audio_flag,
             minutes=minutes,
+            drills=classic_ctx["drills"],
+            shadow_phrases=classic_ctx["shadow_phrases"],
+            return_hash="#home",
         )
     except ValueError as exc:
         raise InvalidQuery(str(exc)) from exc
@@ -2002,6 +2033,29 @@ def next_payload(store_obj, *, minutes=None, audio=None, now=None) -> dict:
         raise
     except Exception as exc:  # noqa: BLE001
         raise PlannerUnavailable(str(exc)) from exc
+
+
+def classic_payload(store_obj, *, kind=None, item_id=None, catalog_only=False) -> dict:
+    """Resuelve un drill o una frase de shadowing por id con caída al catálogo."""
+    kind_key = str(kind or "").strip().casefold()
+    if catalog_only or not kind_key:
+        drills = classic.drills_catalog()
+        shadow_doc = classic.shadow_catalog()
+        if kind_key in ("shadow", "shadowing", "shadow_phrase"):
+            return {"ok": True, "kind": "shadow", "catalog": shadow_doc["items"],
+                    "items": shadow_doc["items"], "catalog_url": "index.html#shadow"}
+        if kind_key in ("drill", "drills"):
+            return {"ok": True, "kind": "drill", "catalog": drills["items"],
+                    "items": drills["items"], "catalog_url": "index.html#drills"}
+        return {"ok": True, "drills": drills, "shadow": classic.shadow_catalog(),
+                "catalog": {"drills": drills["items"], "shadow": classic.shadow_catalog()["items"]}}
+    if kind_key in ("drill", "drills"):
+        result = classic.resolve_drill(item_id)
+    elif kind_key in ("shadow", "shadowing", "shadow_phrase"):
+        result = classic.resolve_shadow(item_id)
+    else:
+        raise InvalidQuery("kind debe ser drill o shadow.")
+    return result
 
 
 def recurrence_payload(store_obj, *, window=None, min_sample=None, family=None,

@@ -18,6 +18,7 @@ import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import classic as classic_module
 from . import evidence as evidence_module
 from . import observations, practice, recurrence
 from .planner_policy import DEFAULT_POLICY, PRIORITY_LABELS, Policy
@@ -222,6 +223,11 @@ def _practice_records(reviews, sessions):
             "kind": session.get("kind") or "",
             "target": session.get("target") or "",
             "moment": _moment(session),
+            "outcome": session.get("outcome") or "",
+            "focus": session.get("focus") or "",
+            "next": session.get("next") or "",
+            "strength": session.get("strength") or "",
+            "session_id": key,
         }
     for review in reviews or []:
         if not isinstance(review, dict):
@@ -239,6 +245,9 @@ def _practice_records(reviews, sessions):
                 existing["title"] = review.get("title") or ""
             if not existing["kind"]:
                 existing["kind"] = review.get("kind") or ""
+            for field_name in ("focus", "next", "strength"):
+                if not existing.get(field_name):
+                    existing[field_name] = review.get(field_name) or ""
         else:
             by_key[key] = {
                 "id": key,
@@ -246,8 +255,118 @@ def _practice_records(reviews, sessions):
                 "kind": review.get("kind") or "",
                 "target": "",
                 "moment": moment,
+                "outcome": "",
+                "focus": review.get("focus") or "",
+                "next": review.get("next") or "",
+                "strength": review.get("strength") or "",
+                "session_id": review.get("session_id") or key,
             }
     return list(by_key.values())
+
+
+EVIDENCE_KIND_LABELS = {
+    "recognition": "reconocimiento declarado",
+    "assisted": "uso asistido",
+    "recall": "recuperación solicitada",
+    "spontaneous": "uso espontáneo",
+}
+OUTCOME_LABELS = {
+    "remembered": "lo recordaste",
+    "review": "necesita repaso",
+    "completed": "completada",
+}
+
+
+def _previous_result(ctx):
+    """Resumen legible del último resultado para explicar la recomendación siguiente."""
+    last = ctx.get("last_completed")
+    evidence_rows = ctx.get("all_recovery") or []
+    latest_evidence = None
+    for record in evidence_rows:
+        if not isinstance(record, dict):
+            continue
+        if latest_evidence is None or (
+            int(record.get("occurred_at") or 0), str(record.get("id") or "")
+        ) > (
+            int(latest_evidence.get("occurred_at") or 0), str(latest_evidence.get("id") or "")
+        ):
+            latest_evidence = record
+    if last is None and latest_evidence is None:
+        return None
+    parts = []
+    data = {
+        "available": True,
+        "session_id": None,
+        "title": "",
+        "kind": "",
+        "outcome": "",
+        "focus": "",
+        "next": "",
+        "completed_at": 0,
+        "evidence": None,
+    }
+    if last is not None:
+        data.update({
+            "session_id": last.get("session_id") or last.get("id"),
+            "title": last.get("title") or "",
+            "kind": last.get("kind") or "",
+            "outcome": last.get("outcome") or "",
+            "focus": last.get("focus") or "",
+            "next": last.get("next") or "",
+            "completed_at": int(last.get("moment") or 0),
+        })
+        title = data["title"] or "tu última práctica"
+        details = []
+        if data["outcome"]:
+            details.append(OUTCOME_LABELS.get(data["outcome"], data["outcome"]))
+        if data["focus"]:
+            details.append("objetivo: %s" % data["focus"])
+        if data["next"]:
+            details.append("siguiente reto: %s" % data["next"])
+        head = "Resultado anterior de «%s»" % title
+        if details:
+            head += " (%s)" % "; ".join(details)
+        parts.append(head + ".")
+    if latest_evidence is not None:
+        kind = latest_evidence.get("kind") or ""
+        label = EVIDENCE_KIND_LABELS.get(kind, kind or "práctica")
+        phrase = latest_evidence.get("phrase") or latest_evidence.get("quote") or "expresión"
+        data["evidence"] = {
+            "id": latest_evidence.get("id"),
+            "card_id": latest_evidence.get("card_id"),
+            "phrase": phrase,
+            "kind": kind,
+            "occurred_at": int(latest_evidence.get("occurred_at") or 0),
+            "session_id": latest_evidence.get("session_id"),
+            "turn": latest_evidence.get("turn"),
+            "origin": latest_evidence.get("origin") or "",
+        }
+        parts.append("Última evidencia: «%s» (%s)." % (phrase, label))
+    data["summary"] = " ".join(parts)
+    return data
+
+
+def _classic_target(ctx):
+    """Expresión o foco más reciente para emparejar drills y shadowing."""
+    for record in ctx.get("all_recovery") or []:
+        if isinstance(record, dict) and record.get("phrase"):
+            return str(record.get("phrase"))
+    last = ctx.get("last_completed")
+    if isinstance(last, dict) and last.get("target"):
+        return str(last.get("target"))
+    if isinstance(last, dict) and last.get("focus"):
+        return str(last.get("focus"))
+    cards = [card for card in (ctx.get("cards") or []) if isinstance(card, dict)]
+    if cards:
+        due_cards = [card for card in cards
+                     if isinstance(card.get("due"), (int, float))
+                     and card.get("due") <= ctx.get("now", 0)]
+        chosen = sorted(due_cards or cards,
+                        key=lambda card: (card.get("due") if isinstance(card.get("due"), (int, float))
+                                          else float("inf"), str(card.get("id") or "")))[0]
+        if chosen.get("phrase"):
+            return str(chosen.get("phrase"))
+    return ""
 
 
 def _build_context(now, history, sessions, evidence, cards, audio_available, policy):
@@ -285,7 +404,7 @@ def _build_context(now, history, sessions, evidence, cards, audio_available, pol
         if key:
             observations_by_phrase.setdefault(key, []).append(obs)
     recurring = recurrence.build(reviews, sessions)
-    return {
+    ctx = {
         "now": now,
         "reviews": reviews,
         "sessions": sessions,
@@ -305,6 +424,8 @@ def _build_context(now, history, sessions, evidence, cards, audio_available, pol
         "observations_by_phrase": observations_by_phrase,
         "recurring": recurring,
     }
+    ctx["previous_result"] = _previous_result(ctx)
+    return ctx
 
 
 def _action_base(policy, kind, action_id, title, objective, reason, audio_available,
@@ -614,10 +735,53 @@ def _free_action(ctx, minutes):
     )
 
 
+def _classic_actions(ctx, classic_doc):
+    """Acciones candidatas para drills y shadowing clásicos (RF-39)."""
+    policy = ctx["policy"]
+    audio_available = ctx["audio_available"]
+    actions = []
+    drill = classic_doc.get("drills") if isinstance(classic_doc, dict) else None
+    if isinstance(drill, dict) and drill.get("available"):
+        drill_id = str(drill.get("id") or "")
+        action = _action_base(
+            policy, "drill", "drill:" + drill_id,
+            drill.get("title") or "Drill clásico",
+            "Practicar el hueco del drill y comprobar la respuesta clásica.",
+            drill.get("reason") or "Drill clásico disponible.",
+            audio_available,
+            drill_id=drill_id,
+            pattern=drill.get("pattern") or "",
+            prompt=drill.get("prompt") or "",
+            classic_url=drill.get("url") or ("index.html#drills?id=" + drill_id),
+            catalog_url=drill.get("catalog_url") or "index.html#drills",
+            route="classic",
+        )
+        actions.append(action)
+    shadow = classic_doc.get("shadow") if isinstance(classic_doc, dict) else None
+    if isinstance(shadow, dict) and shadow.get("available"):
+        phrase_id = str(shadow.get("id") or "")
+        action = _action_base(
+            policy, "shadow", "shadow:" + phrase_id,
+            shadow.get("title") or "Shadowing clásico",
+            "Repetir la frase sobre la referencia y comparar la melodía.",
+            shadow.get("reason") or "Shadowing clásico disponible.",
+            audio_available,
+            phrase_id=phrase_id,
+            phrase_text=shadow.get("text") or "",
+            has_ref=True,
+            classic_url=shadow.get("url") or ("index.html#shadow?phrase=" + phrase_id),
+            catalog_url=shadow.get("catalog_url") or "index.html#shadow",
+            route="classic",
+        )
+        actions.append(action)
+    return actions
+
+
 def build(*, now=None, date=None, history=None, evidence=None, cards=None,
           audio_available=None, audio=None, minutes=None, time_available=None,
           sessions=None, current=None, catalog=None, preferences=None,
-          policy=None) -> dict:
+          policy=None, drills=None, shadow_phrases=None, classic=None,
+          return_hash="#home") -> dict:
     """Construye la propuesta determinista de siguiente práctica.
 
     Acepta ``now`` (ms o ISO) o su alias ``date``; ``history`` son revisiones
@@ -656,14 +820,40 @@ def build(*, now=None, date=None, history=None, evidence=None, cards=None,
     ctx = _build_context(
         now_ms, list(history), sessions, list(evidence), list(cards), audio, selected
     )
+    classic_doc = None
+    if isinstance(classic, dict):
+        classic_doc = classic
+    elif drills is not None or shadow_phrases is not None:
+        classic_doc = classic_module.recommendations(
+            drills=drills,
+            shadow_phrases=shadow_phrases,
+            target=_classic_target(ctx),
+            audio_available=audio,
+            now=now_ms,
+            return_hash=return_hash,
+        )
+    # La última revisión también aporta objetivo/next si la sesión no los tenía.
+    if ctx.get("previous_result") and classic_doc is not None:
+        target = classic_doc.get("target") or _classic_target(ctx)
+        if target and not classic_doc.get("target"):
+            classic_doc["target"] = target
     candidates = []
     candidates.extend(_resume_actions(ctx))
     candidates.extend(_review_actions(ctx))
     candidates.extend(_pattern_actions(ctx))
+    if classic_doc is not None:
+        candidates.extend(_classic_actions(ctx, classic_doc))
     candidates.extend(_scene_actions(ctx, catalog))
     candidates.extend(_guided_actions(ctx))
     # Las acciones recién completadas se colocan detrás de sus alternativas si
     # existen; la política decide el resto del orden y los desempates.
+    previous = ctx.get("previous_result")
+    if previous:
+        for action in candidates:
+            action["previous_result"] = previous
+            summary = previous.get("summary") or ""
+            if summary and summary not in (action.get("reason") or ""):
+                action["reason"] = (action.get("reason") or "") + " " + summary
     candidates.sort(key=selected.sort_key)
     for action in candidates:
         action["fits"] = selected.fits(action, minutes_value)
@@ -709,6 +899,8 @@ def build(*, now=None, date=None, history=None, evidence=None, cards=None,
         "objective": primary["objective"],
         "estimated_minutes": primary["estimated_minutes"],
         "evidence_refs": primary["evidence_refs"],
+        "previous_result": previous,
+        "classic": classic_doc,
     }
     return document
 
